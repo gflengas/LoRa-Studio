@@ -12,6 +12,7 @@ from uuid import uuid4
 from src.config import (
     PROJECT_ROOT, MODELS_DIR, TRAINING_DIR, TRAINING_OUTPUT, TRAINING_IMAGE,
 )
+from src.services.gpu_resources import gpu_operation, watch_gpu
 
 
 class TrainingUnavailable(RuntimeError):
@@ -20,6 +21,11 @@ class TrainingUnavailable(RuntimeError):
 
 class TrainingBusy(RuntimeError):
     pass
+
+
+def get_training_models():
+    # AI Toolkit downloads/caches its own weights when training starts.
+    return {"models": [{"id": "z-image-turbo", "name": "Z-Image Turbo"}]}
 
 
 def call_docker(*args, timeout=30):
@@ -86,7 +92,7 @@ def prepare_dataset(dataset_path, output_folder):
                 if image_path.is_symlink() or caption_path.is_symlink():
                     raise ValueError("Dataset images and captions must be regular files, not symbolic links.")
                 if not caption_path.is_file():
-                    raise ValueError(f"Missing caption for {name}. Include a matching .txt file; local auto-captioning is not implemented.")
+                    raise ValueError(f"Missing caption for {name}. Generate captions from the training page or add a matching .txt file.")
                 size = image_path.stat().st_size
                 total_bytes += size
                 if count >= 500 or total_bytes > 2 * 1024**3:
@@ -156,7 +162,7 @@ def build_training_config(req, job_id):
 
 def train_LoRa_locally(req):
     """Prepare an isolated dataset and submit one on-demand AI Toolkit container."""
-    with training_lock():
+    with gpu_operation("training") as gpu, training_lock():
         check_training_engine()
         label = "lora-studio.project=" + hashlib.sha256(str(PROJECT_ROOT).encode()).hexdigest()[:16]
         active = call_docker("ps", "-aq", "--filter", f"label={label}",
@@ -166,12 +172,6 @@ def train_LoRa_locally(req):
             raise TrainingUnavailable("Could not check running training jobs.")
         if active.stdout.strip():
             raise TrainingBusy("A local training job is already running. Wait for it or cancel it first.")
-        comfy = call_docker("ps", "-q", "--filter", "label=com.docker.compose.service=comfyui")
-        if comfy.returncode:
-            raise TrainingUnavailable("Could not check GPU availability.")
-        if comfy.stdout.strip():
-            raise TrainingBusy("Stop the ComfyUI inference container before training to free GPU memory.")
-
         job_id = str(uuid4())
         folder = TRAINING_DIR / job_id
         dataset = folder / "dataset"
@@ -196,6 +196,7 @@ def train_LoRa_locally(req):
             "container": container, "trainingUrl": f"/api/training/{job_id}",
         }
         write_job(job)
+        watch_gpu(gpu, job_id)
         try:
             created = call_docker(
                 "create", "--name", container, "--label", label, "--gpus", "all",

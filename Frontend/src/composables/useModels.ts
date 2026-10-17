@@ -14,7 +14,11 @@ export function useModels() {
   const error = ref('');
   const connectionError = ref('');
   function reportConnectionError(cause: unknown) {
-    if (cause instanceof ApiError && cause.status === 503) {
+    if (
+      cause instanceof ApiError &&
+      cause.status === 503 &&
+      cause.code !== 'gpu_unavailable'
+    ) {
       connectionError.value = cause.message;
       catalog.value.inferenceAvailable = false;
     }

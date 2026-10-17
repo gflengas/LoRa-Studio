@@ -6,17 +6,17 @@ icons, and locally served Inter fonts.
 
 ## Current status
 
-- **Inference:** local SDXL, FLUX.2 klein, Z-Image Turbo and Qwen-Image-2.1 Turbo generation through an on-demand ComfyUI container,
+- **Inference:** local Z-Image Turbo and Qwen-Image-2.1 Turbo generation through an on-demand ComfyUI container,
   with queued jobs, output gallery, download and seed reuse.
-- **Model Settings:** discovers compatible SDXL checkpoints and complete supported model packages from ComfyUI.
-  These workflows use the base models only; LoRA loading is not wired yet.
+- **Model selection:** inference dropdowns discover complete Qwen-Image and Z-Image packages from ComfyUI; use the adjacent refresh icons to rescan.
+  Compatible local transformer LoRAs can be selected with adjustable strength and trigger-word insertion.
 - **Training:** local Z-Image Turbo LoRA jobs through Ostris AI Toolkit, with a
   dataset folder browser, live logs, cancellation and local output paths.
 
 ## Run locally without Docker
 
 Requirements: Node.js 22.12+ (or another version supported by Vite), npm, and
-Python 3.11. The Python dependencies are pinned for the existing cloud trainer.
+Python 3.11. The frontend and backend run natively; GPU engines run in Docker.
 
 From the repository root:
 
@@ -53,6 +53,50 @@ each service.
 Vite forwards `/api` requests to `http://127.0.0.1:5000`. To change that target,
 set `API_PROXY_TARGET` in `Frontend/.env.local`. Use `VITE_API_URL` only when
 calling a separate API origin. Restart Vite after changing environment variables.
+
+## Local captioning server (Qwen3.6)
+
+Qwen3.6-35B-A3B runs in an on-demand llama.cpp CUDA container, using the
+Unsloth UD-Q4_K_M GGUF and matching F16 vision encoder (23.03 GB total).
+The Docker image is pinned by digest. The training page's **Generate Captions**
+button sends images to this server one at a time using the subject description prompts and optional characteristics.
+
+From the repository root, with Docker and NVIDIA Container Toolkit configured
+as described below:
+
+```bash
+python3 captioning/download_model.py
+docker compose -f compose.captioning.yml up -d captioner
+docker compose -f compose.captioning.yml logs -f captioner
+```
+
+The downloader needs Python 3 and curl. It saves weights to
+`models/captioning/qwen3.6-35b/`, verifies the pinned revision, sizes and SHA-256
+checksums from `captioning/model.json`, and resumes interrupted `.part` downloads.
+Run only one downloader at a time. Weights are ignored by Git and mounted
+read-only in the container.
+
+Open <http://127.0.0.1:8080> for chat and image attachments. The server loads
+Qwen3.6 on the first request; `/health` confirms server readiness. The OpenAI-compatible endpoint
+is `/v1/chat/completions`, with model name `qwen3.6-35b`. The port is accessible
+only on this PC. Images are sent in requests rather than giving the server
+access to dataset folders. Use **Generate Captions** on the training page to save
+one description beside each image. Captioning uses non-thinking mode.
+The 16 GB GPU cannot hold all weights: llama.cpp automatically fits GPU layers
+and CPU offloading to available memory. Defaults are one request slot, 4096
+context tokens, eight CPU threads and a 2048 MiB GPU memory margin.
+`CAPTION_CONTEXT`, `CAPTION_THREADS` and `CAPTION_VRAM_MARGIN` override these
+values when recreating the container. LoRA Studio unloads the model after each
+captioning job. Direct chat requests also release model memory after 30 idle
+seconds. Loading the model again adds latency to the next request. The server
+can stay running alongside ComfyUI. To stop or restart it manually:
+
+```bash
+docker compose -f compose.captioning.yml stop captioner
+docker compose -f compose.captioning.yml start captioner
+```
+
+The container has `restart: "no"`; the app does not start it automatically.
 
 ## Local inference (start only when needed)
 
@@ -91,20 +135,20 @@ docker compose version
 For a fresh checkout (skip cloning if you already have the repository):
 
 ```bash
-git clone https://github.com/gflengas/FLUX-LoRa-Training-Tool.git
-cd FLUX-LoRa-Training-Tool
+git clone https://github.com/gflengas/LoRa-Studio.git
+cd LoRa-Studio
 ```
 
 Run the remaining commands from that repository directory. Use your regular
 user for these folders and model downloads, so the container can write outputs:
 
 ```bash
-mkdir -p models/checkpoints models/diffusion_models models/text_encoders models/vae models/loras
+mkdir -p models/diffusion_models models/text_encoders models/vae models/loras
 mkdir -p outputs/comfyui outputs/inference .runtime/comfyui-input .runtime/comfyui-user
 ```
 
 ```text
-FLUX-LoRa-Training-Tool/
+LoRa-Studio/
 ├── Frontend/                    # Native Vue app, port 3000
 ├── backend/                     # Native Flask API, port 5000
 ├── comfyui/
@@ -113,11 +157,10 @@ FLUX-LoRa-Training-Tool/
 │   └── models.json              # Official source revisions, filenames and checksums
 ├── compose.inference.yml        # Starts only ComfyUI, port 8188
 ├── models/                      # Host files mounted read-only at /opt/ComfyUI/models
-│   ├── checkpoints/             # Complete SDXL checkpoints (optional)
-│   ├── diffusion_models/        # FLUX, Z-Image and Qwen generation weights
+│   ├── diffusion_models/        # Z-Image and Qwen generation weights
 │   ├── text_encoders/           # Prompt encoders
 │   ├── vae/                     # Image decoders
-│   └── loras/                   # Reserved; LoRA loading is not implemented yet
+│   └── loras/                   # Local and downloaded LoRA adapters
 ├── outputs/
 │   ├── comfyui/                 # Engine originals, mounted at /data/output
 │   └── inference/               # Flask copies and job JSON, served by our API
@@ -138,18 +181,12 @@ Install Python 3 if needed, then run:
 python3 comfyui/download_models.py
 ```
 
-This downloads **FLUX.2 klein Base 4B, Z-Image Turbo INT8 and Qwen-Image-2.1
-Turbo INT8**, including their encoders and VAEs, into the folders above. Allow
-about **40 GB for these weights**, plus extra space for the Docker image and
+This downloads **Z-Image Turbo INT8 and Qwen-Image-2.1 Turbo INT8**, including their encoders and VAEs, into the folders above. Allow
+about **31.9 GB for these weights**, plus extra space for the Docker image and
 outputs. It uses pinned official Comfy Org files from `comfyui/models.json`,
 checks sizes and SHA-256 hashes, and renames `.part` files only after verification.
 Run the same command to resume an interrupted download; existing complete files
 are verified and reused. Do not run two copies of the downloader simultaneously.
-
-SDXL is optional. To keep using the original model, place the
-[official SDXL base checkpoint](https://huggingface.co/stabilityai/stable-diffusion-xl-base-1.0/blob/main/sd_xl_base_1.0.safetensors)
-at `models/checkpoints/sd_xl_base_1.0.safetensors` (about 6.94 GB extra).
-The component filenames and shared encoder are listed below.
 
 ### 4. Build and launch ComfyUI
 
@@ -177,7 +214,7 @@ and backend using the earlier instructions.
 
 ### 5. Use, stop and restart
 
-Wait for ComfyUI to start, then refresh **Model Settings** at
+Wait for ComfyUI to start, then use the refresh icon beside **Base model** on the inference page at
 <http://127.0.0.1:3000> and generate an image. ComfyUI itself is available at
 <http://127.0.0.1:8188>. Stop it to release GPU memory:
 
@@ -198,33 +235,26 @@ Polling once after completion is required to copy the result.
 ### Model discovery and inference settings
 
 Text-to-image supports 512–1024 dimensions in multiples of 64, with 1–4 images.
-LoRA loading is not wired into inference yet.
 
-Add complete SDXL `.safetensors` checkpoints to `models/checkpoints/` (subfolders
-are supported), then click **Refresh** in Model Settings. The backend checks
-SDXL tensor names/shapes without loading the weights. Standard base/finetuned
-checkpoints must contain the UNet, both encoders and VAE; refiners, inpainting,
-legacy `.ckpt` files and incomplete downloads are excluded.
-
-The following component packages are also discovered through ComfyUI. All three
-files for a package must be present and complete; use the filenames below.
+Both supported packages are discovered through ComfyUI. All three files for a
+package must be present and complete; use the filenames below, then click
+the refresh icon beside **Base model** on the inference page.
 
 | Model | `models/diffusion_models/` | `models/text_encoders/` | `models/vae/` |
 | --- | --- | --- | --- |
-| [FLUX.2 klein Base 4B](https://huggingface.co/Comfy-Org/flux2-klein) | `flux-2-klein-base-4b.safetensors` | `qwen_3_4b.safetensors` | `flux2-vae.safetensors` |
 | [Z-Image Turbo](https://huggingface.co/Comfy-Org/z_image_turbo) | `z_image_turbo_int8_convrot.safetensors` | `qwen_3_4b.safetensors` | `ae.safetensors` |
 | [Qwen-Image-2.1 Turbo](https://huggingface.co/Comfy-Org/Qwen-Image-2.1) | `qwen_image_2.1_turbo_int8_convrot.safetensors` | `qwen3vl_8b_int8_convrot.safetensors` | `qwen_image_2.1_vae_bf16.safetensors` |
 
-FLUX and Z-Image share one text encoder. These packages total about 40 GB.
+The six component files total about 31.9 GB.
 Download into a `.part` file and rename only when complete. Refresh the model
 list after adding files; no `.env` change or restart is needed. Header checks are
 cached by file size and modification time. The component profiles select the
 matching workflow; arbitrary new architectures still require a workflow.
 
-Selecting a model applies its sampling defaults: FLUX Base uses 20 steps/CFG 5,
-Z-Image Turbo uses 8 steps/CFG 1, and Qwen Turbo uses its fixed official 8-step
-sigma schedule/CFG 1. Unsupported controls are disabled, and the API rejects
-incompatible fixed settings. Precision stays in the backend profiles.
+Selecting a model applies its sampling defaults: Z-Image Turbo uses 8 steps,
+and Qwen Turbo uses its fixed official 8-step sigma schedule. Both workflows
+use guidance 1 with their required conditioning. Qwen steps are fixed in the UI
+and enforced by the API. Precision stays in the backend profiles.
 
 `COMFYUI_URL` can be set in the repository-root `.env`. `MODELS_DIR` optionally
 changes the backend's model root; it must match the host directory mounted into
@@ -234,25 +264,78 @@ API flow: `GET /api/models`, `POST /api/inference` (202 with `jobId`), then
 `GET /api/inference/<jobId>` until completed or failed. Completed results contain
 local image URLs and seeds. Multiple images use consecutive seeds.
 
+### Using a LoRA for inference
+
+1. Put a complete `.safetensors` adapter in `models/loras/` (subfolders work).
+2. Select its base model on **Inference** and press the refresh icon beside
+   **LoRA**. Only adapters compatible with that model appear.
+3. Select the adapter, set **LoRA strength** (0–2; default 0.8), and use
+   **Add trigger words** if the adapter has known triggers. This button adds
+   missing triggers to the prompt without repeating them.
+4. Generate normally. Choose **None** to use the base model; strength 0 also
+   disables the adapter's effect.
+
+Discovery uses ComfyUI's file list and reads safetensors headers without loading
+weights. Standard PEFT/Ostris and Kohya transformer LoRAs are identified from
+paired matrices and architecture dimensions. Incomplete, unrecognized and
+text-encoder adapters are omitted. Qwen-Image 2.1 uses a different architecture
+from earlier Qwen-Image models; their LoRAs are excluded. The API revalidates
+availability and compatibility before reserving the GPU.
+
+Names and triggers come from embedded metadata or an optional standard
+`<filename>.civitai.info` JSON file (`name` and `trainedWords`). No online lookup
+is needed during inference. Locally trained adapters are saved into this same
+folder; refresh LoRAs after training completes.
+
+The supplied example, [ZiT Gothic Lines](https://civitai.com/models/599757?modelVersionId=2924569),
+uses Z-Image Turbo and trigger `G0thicL1nes`. Its file is
+`ZiTMythG0thicL1nes.safetensors`; Civitai currently requires login to download it.
+
+The workflow applies `LoraLoaderModelOnly` before model sampling or Qwen's
+conditioning cache. `loraId` and `strength` are saved with each inference job.
+
 ## Training from the local frontend
 
-1. Open **Training** and enter a LoRA name/trigger word.
-2. Browse to a dataset folder on this PC, or paste its absolute path. Each image
-   needs a matching `.txt` caption (for example `photo.jpg` and `photo.txt`).
-3. Review the Z-Image Turbo settings. Start with the 512px, rank-16 defaults.
-4. Start training. The page polls progress, shows logs and local output paths,
+1. Open **Training**, enter a LoRA name/trigger word, and select a base model.
+   The adjacent refresh icon reloads supported training models from
+   `GET /api/training/models`; Z-Image Turbo is currently supported. This list
+   is independent of ComfyUI; AI Toolkit downloads/caches its own weights.
+2. Optionally fill in the subject characteristics. These values and the trigger
+   name are included in the original human/pet/item caption prompt.
+3. Browse to a dataset folder on this PC, or paste its absolute path. Click
+   **Generate Captions** below the folder picker if captions are needed. Start
+   the captioning container first. Images are processed sequentially, including
+   subfolders, and each description is saved beside its image as a UTF-8 `.txt`
+   file (`photo.jpg` → `photo.txt`). Existing captions are preserved unless
+   **Replace existing captions** is selected. Progress, cancellation and recovery
+   after refreshing the page are supported.
+4. Review captions and the Z-Image Turbo settings (512px, rank-16 defaults).
+   The app releases model memory automatically; keep both engine containers up.
+5. Start training. The page polls progress, shows logs and local output paths,
    and lets you stop the job. The last job ID is kept in browser storage so
    refreshing the page reconnects to it; training continues independently.
 
 Folder browsing uses `GET /api/training/folders?path=...` on the local backend.
 Keep the frontend and API bound to loopback as shown above.
 
-**Planned: local LLM image descriptions.** The checkbox is a placeholder for
-using a local vision-language model to generate captions, replacing the old xAI
-API step. This is not implemented yet. While checked, training is disabled;
-uncheck it and supply existing captions to train now. Future work: connect a
-local vision model, use the trigger/subject information when describing images,
-and write caption sidecars without silently overwriting existing captions.
+Captioning uses `POST /api/captioning/start` with `datasetPath`, `modelInfo`
+(name, type, characteristics string) and optional `overwrite` (default false).
+Poll `GET /api/captioning/<captioningId>` for counts and the current filename;
+`POST /api/captioning/<captioningId>/cancel` stops after the current request.
+Completed captions survive cancellation or a failed image request. Jobs are kept
+under `.runtime/captioning/`. If the backend restarts during a job, generate again
+with replacement unchecked to continue from existing captions. `LLAMACPP_URL`
+optionally overrides the backend's default `http://127.0.0.1:8080` endpoint.
+
+Captioning, local training and image generation share one GPU reservation.
+Starting any of them blocks the other actions in the UI and returns HTTP 409
+from their start endpoints until the workload and memory cleanup finish. The
+reservation is shared across backend workers and survives browser refreshes;
+background monitors release it even if the page is closed. `GET /api/gpu`
+reports the active operation. ComfyUI unloads its models through `/free`, and
+llama.cpp uses `/models/unload`; their containers remain running. CUDA contexts
+can retain a small amount of VRAM. Direct requests to the engines' own ports
+bypass the app's reservation, so use LoRA Studio for coordinated workloads.
 
 ## Local Z-Image Turbo training backend
 
@@ -262,26 +345,23 @@ inference). Run Flask from a login session with Docker group access:
 ```bash
 backend/.venv/bin/python -m pip install -r backend/requirements.txt
 docker compose -f compose.training.yml --profile training build trainer
-docker compose -f compose.inference.yml stop comfyui
 ```
 
 Flask launches one GPU container per request; it exits when training finishes,
-uses `restart: no`, and exposes no ports. Stop ComfyUI before submitting training.
-An active training container blocks another training job. No cloud training or
-captioning service is called for `engine: local`. Omit `engine` (or use
-`replicate`) to retain the existing cloud API behavior.
+uses `restart: no`, and exposes no ports. The backend frees idle inference and
+captioning models before submitting training. An active GPU task blocks other
+GPU tasks until it completes. Training and captioning use the local engines.
 
 Use an existing local folder containing JPG/PNG/WebP images and matching UTF-8
 `.txt` captions (subfolders are allowed). Include the subject trigger in your
-captions. Images must be at least 256px per side. Missing captions are rejected;
-automatic local captioning is not implemented. The backend snapshots the dataset
+captions. Images must be at least 256px per side. Generate missing captions with
+the separate captioning action before training. The backend snapshots the dataset
 into the job folder, leaving your originals untouched. No upload is needed.
 
 Send `POST /api/training/start` with the absolute dataset directory:
 
 ```json
 {
-  "engine": "local",
   "modelId": "z-image-turbo",
   "modelInfo": {"name": "person_xyz", "type": "human"},
   "datasetPath": "/absolute/path/to/person-dataset",
@@ -293,7 +373,6 @@ Send `POST /api/training/start` with the absolute dataset directory:
     "resolution": "512",
     "optimizer": "adamw8bit",
     "captionDropoutRate": 0.05,
-    "autoCaptioning": false,
     "saveEvery": 250,
     "seed": 42
   }
@@ -334,7 +413,7 @@ Storage:
 Completed results remain available after Docker stops. Stopped containers are
 retained for diagnostics; remove a specific one with
 `docker rm lora-training-<trainingId>` after completion/cancellation. Do not
-remove active containers. The inference LoRA loader is separate follow-up work.
+remove active containers. Completed LoRAs become available through the inference refresh icon.
 
 ## Development
 
@@ -356,9 +435,8 @@ needs a static file server and an `/api` proxy to Flask.
 - `Frontend/src/style.css`: shared colors, controls, and responsive layouts.
 - `backend/src/api/`: Flask routes and request/response schemas.
 
-No router, global state library, UI component kit, CSS framework, or HTTP client
-library is required. The retired React/Next.js frontend and legacy CLI have
-been removed.
+The frontend uses Vue state, native controls and fetch without additional UI
+or state management libraries.
 
 ## Verification scope
 
@@ -367,26 +445,13 @@ The frontend build checks Vue and TypeScript. Run backend tests with
 They cover validation, unavailable engines, model filtering, submission/seeds,
 image persistence, local dataset handling, training lifecycle and cancellation.
 
-Local SDXL inference was verified through the Vue page, Flask API, and ComfyUI
-Docker container on an RTX 5060 Ti (16 GB), using a 1024 × 768 dog/Ferrari prompt.
-On 2026-10-13, FLUX.2 klein Base 4B, Z-Image Turbo INT8 and Qwen-Image-2.1
-Turbo INT8 also completed through the Vue page at 1024 × 1024, using the same
-portrait prompt and seed 42. ComfyUI reported 74.20 s, 16.03 s and 17.88 s
-respectively, including model loading for those runs; these are smoke-test
-measurements, not a controlled performance benchmark. All eight downloaded
-component files passed their official SHA-256 checks.
+Qwen-Image and Z-Image base-model generation, local Qwen3.6 captioning and a
+two-step Z-Image training job have been verified through the app on an RTX
+5060 Ti (16 GB). The GPU handoff was checked with both engine servers running;
+competing jobs were rejected until the active job and memory cleanup finished.
 
-On 2026-10-14, local Z-Image Turbo training completed a two-step, rank-16,
-512px smoke test on the RTX 5060 Ti using one previously generated portrait.
-The API returned the saved LoRA path; all 240 saved `lora_B` tensors contained
-nonzero updates, and all 480 tensors were finite. Layer offloading was needed
-with the desktop using about 3 GB of VRAM. This verifies the training pipeline,
-not portrait identity quality or sustained training at larger resolutions.
-The connected frontend also completed a two-step job, including folder selection,
-submission, polling, refresh recovery and displaying the saved local LoRA path.
-
-Inference still uses base models only. Current Replicate/xAI availability and
-a full person-LoRA quality evaluation have not been verified.
+The training check verifies execution and adapter saving. A full portrait
+training run and evaluation of identity quality remain to be done.
 
 ## License
 

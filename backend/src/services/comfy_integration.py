@@ -1,15 +1,18 @@
 import json
 import os
+from pathlib import Path
+import re
 import secrets
 import struct
 import tempfile
+from collections import Counter
 from functools import lru_cache
-from pathlib import Path
-from uuid import UUID
+from uuid import UUID, uuid4
 
 import httpx
 from src.config import COMFYUI_URL, MODELS_DIR, INFERENCE_OUTPUT
-from src.services.comfy_workflows import MODEL_PROFILES, create_component_workflow
+from src.services.comfy_workflows import MODEL_PROFILES, create_workflow
+from src.services.gpu_resources import gpu_operation, watch_gpu
 
 
 def call_comfy(method, path, **kwargs):
@@ -45,18 +48,6 @@ def read_model_header(path, size, modified):
         return {}
 
 
-def is_sdxl_checkpoint(path, size, modified):
-    header = read_model_header(path, size, modified)
-    signatures = {
-        "model.diffusion_model.input_blocks.0.0.weight": [320, 4, 3, 3],
-        "model.diffusion_model.input_blocks.4.1.transformer_blocks.0.attn2.to_k.weight": [640, 2048],
-        "conditioner.embedders.0.transformer.text_model.embeddings.token_embedding.weight": [49408, 768],
-        "conditioner.embedders.1.model.token_embedding.weight": [49408, 1280],
-        "first_stage_model.decoder.conv_out.weight": [3, 128, 3, 3],
-    }
-    return all(header.get(name, {}).get("shape") == shape for name, shape in signatures.items())
-
-
 def component_available(category, name, filenames):
     root = (MODELS_DIR / category).resolve()
     path = (root / name).resolve()
@@ -69,73 +60,136 @@ def component_available(category, name, filenames):
         return False
 
 
-def get_models():
-    # ComfyUI supplies the filenames it can load; local headers identify compatible models.
-    checkpoints = call_comfy("GET", "/models/checkpoints")
-    checkpoint_dir = (MODELS_DIR / "checkpoints").resolve()
-    models = []
-    for name in sorted(set(checkpoints), key=str.casefold):
-        path = (checkpoint_dir / name).resolve()
-        if path.suffix.lower() != ".safetensors" or not path.is_relative_to(checkpoint_dir):
+def lora_base_model(header):
+    """Identify supported transformer adapters from their paired matrix shapes."""
+    families = set()
+    pairs = 0
+    matched = set()
+    for key, tensor in header.items():
+        match = re.fullmatch(r"(.+)\.(lora_A|lora_down)(\.default)?\.weight", key)
+        if not match:
+            continue
+        module, down, suffix = match.groups()
+        if re.search(r"(?:^|[._])(?:lora_te\d*|text_encoders?)[._]", module):
+            return None
+        up = "lora_B" if down == "lora_A" else "lora_up"
+        partner_name = f"{module}.{up}{suffix or ''}.weight"
+        partner = header.get(partner_name, {})
+        a, b = tensor.get("shape", []), partner.get("shape", [])
+        if (not isinstance(a, list) or not isinstance(b, list) or len(a) != 2 or len(b) != 2
+                or not all(type(size) is int and size > 0 for size in a + b)
+                or a[0] != b[1]):
+            return None
+        pairs += 1
+        matched.update((key, partner_name))
+        module = module.lower().replace(".", "_")
+        if (re.search(r"(?:^|_)(?:layers|noise_refiner|context_refiner)_\d+_(?:attention|feed_forward|adaln_modulation)_", module)
+                and 3840 in (a[1], b[0])):
+            families.add("z-image-turbo")
+        if (re.search(r"(?:^|_)transformer_blocks_\d+_(?:attn|img_mlp|img_mod|txt_mlp|txt_mod)_", module)
+                and 4096 in (a[1], b[0])):
+            families.add("qwen-image-2.1-turbo")
+    matrices = {key for key in header if re.search(r"\.(?:lora_A|lora_B|lora_down|lora_up)(?:\.default)?\.weight$", key)}
+    return next(iter(families)) if pairs and len(families) == 1 and matched == matrices else None
+
+
+def lora_details(path, header):
+    metadata = header.get("__metadata__", {})
+    if not isinstance(metadata, dict):
+        metadata = {}
+    info = {}
+    # Optional standard Civitai metadata supplies its display name and triggers.
+    sidecar = path.with_suffix(".civitai.info")
+    try:
+        if not sidecar.is_symlink() and sidecar.is_file() and sidecar.stat().st_size <= 1024**2:
+            data = json.loads(sidecar.read_text(encoding="utf-8"))
+            if isinstance(data, dict):
+                info = data
+    except (OSError, ValueError):
+        pass
+    name = info.get("name") or metadata.get("modelspec.title") or metadata.get("ss_output_name") or path.stem
+    if not isinstance(name, str):
+        name = path.stem
+    words = info.get("trainedWords") or metadata.get("modelspec.trigger_phrase") or []
+    if not words:
+        try:
+            frequencies = json.loads(metadata.get("ss_tag_frequency", "{}"))
+            tags = {tag for group in frequencies.values() if isinstance(group, dict) for tag in group}
+            if metadata.get("ss_output_name") in tags:
+                words = [metadata["ss_output_name"]]
+            elif len(tags) == 1:
+                words = list(tags)
+        except (ValueError, TypeError, AttributeError):
+            pass
+    if isinstance(words, str):
+        words = words.split(",")
+    if not isinstance(words, list):
+        words = []
+    words = list(dict.fromkeys(word.strip(" ,.\n\t") for word in words
+                               if isinstance(word, str) and 0 < len(word.strip(" ,.\n\t")) <= 128))[:8]
+    return name.strip()[:256], words
+
+
+def get_loras(filenames):
+    root = (MODELS_DIR / "loras").resolve()
+    loras = []
+    for name in sorted(set(filenames), key=str.casefold):
+        path = (root / name).resolve()
+        if path.suffix.lower() != ".safetensors" or not path.is_relative_to(root):
             continue
         try:
             stat = path.stat()
+            header = read_model_header(str(path), stat.st_size, stat.st_mtime_ns)
+            base_model = lora_base_model(header)
+            if not base_model:
+                continue
+            label, words = lora_details(path, header)
+            loras.append({"id": name, "name": label, "baseModelId": base_model, "triggerWords": words})
         except OSError:
             continue
-        if is_sdxl_checkpoint(str(path), stat.st_size, stat.st_mtime_ns):
-            label = str(Path(name).with_suffix("")).replace("_", " ")
-            models.append({"id": name, "name": label, "family": "SDXL"})
+    counts = Counter(lora["name"] for lora in loras)
+    for lora in loras:
+        if counts[lora["name"]] > 1:
+            lora["name"] += f" ({Path(lora['id']).stem[:8]})"
+    return loras
+
+
+def get_models():
+    # ComfyUI supplies the filenames it can load; local headers identify compatible models.
+    models = []
     categories = {category: call_comfy("GET", f"/models/{category}")
                   for category in ("diffusion_models", "text_encoders", "vae")}
     for model_id, profile in MODEL_PROFILES.items():
         if all(component_available(category, profile[category], filenames)
                for category, filenames in categories.items()):
             models.append({"id": model_id, **{key: profile[key] for key in
-                           ("name", "family", "defaults", "fixedSteps", "fixedGuidance", "negativePrompt")}})
-    return {"models": models, "loras": [], "inferenceAvailable": bool(models)}
-
-
-def create_workflow(settings, seed):
-    if settings.modelId in MODEL_PROFILES:
-        return create_component_workflow(settings, seed, MODEL_PROFILES[settings.modelId])
-    # Load the model, encode both prompts, then sample and save each image.
-    workflow = {
-        "1": {"class_type": "CheckpointLoaderSimple", "inputs": {"ckpt_name": settings.modelId}},
-        "2": {"class_type": "CLIPTextEncode", "inputs": {"text": settings.prompt, "clip": ["1", 1]}},
-        "3": {"class_type": "CLIPTextEncode", "inputs": {"text": settings.negativePrompt, "clip": ["1", 1]}},
-        "4": {"class_type": "EmptyLatentImage", "inputs": {
-            "width": settings.width, "height": settings.height, "batch_size": 1
-        }},
-    }
-    for index in range(settings.images):
-        sampler, decoder, output = str(10 + index * 3), str(11 + index * 3), str(12 + index * 3)
-        workflow[sampler] = {"class_type": "KSampler", "inputs": {
-            "model": ["1", 0], "positive": ["2", 0], "negative": ["3", 0],
-            "latent_image": ["4", 0], "seed": (seed + index) % 4294967296,
-            "steps": settings.steps, "cfg": settings.guidance,
-            "sampler_name": "dpmpp_2m", "scheduler": "karras", "denoise": 1.0
-        }}
-        workflow[decoder] = {"class_type": "VAEDecode", "inputs": {"samples": [sampler, 0], "vae": ["1", 2]}}
-        workflow[output] = {"class_type": "SaveImage", "inputs": {
-            "images": [decoder, 0], "filename_prefix": "LoRA-Studio/image"
-        }}
-    return workflow
+                           ("name", "family", "defaults", "fixedSteps")}})
+    loras = get_loras(call_comfy("GET", "/models/loras"))
+    return {"models": models, "loras": loras, "inferenceAvailable": bool(models)}
 
 
 def start_inference(settings):
-    if settings.loraId:
-        raise ValueError("LoRA loading is not implemented yet")
-    if settings.modelId not in [model["id"] for model in get_models()["models"]]:
+    catalog = get_models()
+    if settings.modelId not in [model["id"] for model in catalog["models"]]:
         raise ValueError("Select an available model")
-
-    # Create storage before queueing a GPU job.
-    INFERENCE_OUTPUT.mkdir(parents=True, exist_ok=True)
+    if settings.loraId:
+        lora = next((item for item in catalog.get("loras", []) if item["id"] == settings.loraId), None)
+        if lora is None:
+            raise ValueError("The selected LoRA is missing, incomplete or unsupported. Refresh the LoRA list.")
+        if lora["baseModelId"] != settings.modelId:
+            raise ValueError("The selected LoRA is not compatible with this base model.")
     seed = settings.seed if settings.seed is not None else secrets.randbits(32)
-    result = call_comfy("POST", "/prompt", json={"prompt": create_workflow(settings, seed)})
-    job_id = str(UUID(result["prompt_id"]))
-    job = {"seed": seed, "settings": settings.model_dump()}
-    (INFERENCE_OUTPUT / f"{job_id}.json").write_text(json.dumps(job))
-    return {"status": "queued", "jobId": job_id}
+    workflow = create_workflow(settings, seed)
+
+    with gpu_operation("inference") as gpu:
+        # Persist identity before submitting, including if the HTTP response is lost.
+        INFERENCE_OUTPUT.mkdir(parents=True, exist_ok=True)
+        job_id = str(uuid4())
+        job = {"seed": seed, "settings": settings.model_dump()}
+        (INFERENCE_OUTPUT / f"{job_id}.json").write_text(json.dumps(job))
+        watch_gpu(gpu, job_id)
+        call_comfy("POST", "/prompt", json={"prompt": workflow, "prompt_id": job_id})
+        return {"status": "queued", "jobId": job_id}
 
 
 def get_inference_status(job_id):

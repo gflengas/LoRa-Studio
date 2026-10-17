@@ -21,6 +21,10 @@ class TrainingTests(unittest.TestCase):
         self.temp = tempfile.TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)
         self.root = Path(self.temp.name)
+        for name in ("gpu_operation", "watch_gpu"):
+            override = patch.object(training, name)
+            override.start()
+            self.addCleanup(override.stop)
         for module in (training, routes):
             for name, relative in (("MODELS_DIR", "models"),
                                    ("TRAINING_DIR", "jobs"), ("TRAINING_OUTPUT", "output")):
@@ -31,7 +35,7 @@ class TrainingTests(unittest.TestCase):
         self.dataset = self.root / "dataset"
         self.dataset.mkdir()
         self.client = app.test_client()
-        self.body = {"engine": "local", "modelInfo": {"name": "person_xyz", "type": "human"},
+        self.body = {"modelInfo": {"name": "person_xyz", "type": "human"},
                      "datasetPath": str(self.dataset)}
 
     def prepare_images(self):
@@ -62,16 +66,23 @@ class TrainingTests(unittest.TestCase):
                 self.assertEqual(response.status_code, expected)
             docker.assert_not_called()
 
-    def test_local_validation_never_calls_cloud_or_docker(self):
-        with patch.object(training, "call_docker") as docker, patch.object(routes, "train_LoRa_with_api") as cloud:
+    def test_training_catalog_is_independent_of_comfyui_and_docker(self):
+        with patch.object(training, "call_docker") as docker, patch.object(routes, "get_models") as comfy:
+            response = self.client.get("/api/training/models")
+            self.assertEqual(response.status_code, 200)
+            self.assertEqual(response.json["models"], [{"id": "z-image-turbo", "name": "Z-Image Turbo"}])
+            docker.assert_not_called()
+            comfy.assert_not_called()
+
+    def test_local_validation_rejects_invalid_or_obsolete_options_before_docker(self):
+        with patch.object(training, "call_docker") as docker:
             for changes in ({"settings": {"steps": -1}}, {"settings": {"resolution": "513"}},
                             {"settings": {"learningRate": float("nan")}},
-                            {"settings": {"autoCaptioning": True}},
+                            {"settings": {"autoCaptioning": True}}, {"settings": {"autoCaptioning": False}},
                             {"modelInfo": {"name": "../../escape"}}, {"modelId": "qwen"}, {"engine": "unknown"}):
                 response = self.client.post("/api/training/start", json={**self.body, **changes})
                 self.assertEqual(response.status_code, 400, response.json)
             docker.assert_not_called()
-            cloud.assert_not_called()
 
     def test_dataset_rejects_missing_captions_symlinks_and_nonlocal_paths(self):
         self.prepare_images()
@@ -113,8 +124,7 @@ class TrainingTests(unittest.TestCase):
             response = self.client.post("/api/training/start", json=self.body)
             self.assertEqual(response.status_code, 503)
             self.assertIn("build trainer", response.json["message"])
-        for calls in ([result(), result(), result("active")],
-                      [result(), result(), result(), result("comfy")]):
+        for calls in ([result(), result(), result("active")],):
             with patch.object(training, "call_docker", side_effect=calls):
                 self.assertEqual(self.client.post("/api/training/start", json=self.body).status_code, 409)
 
@@ -159,7 +169,7 @@ class TrainingTests(unittest.TestCase):
     def test_launch_failure_retains_identity_for_recovery(self):
         self.prepare_images()
         with patch.object(training, "call_docker", side_effect=[
-            result(), result(), result(), result(), result(), result(code=1, stderr="GPU runtime error"),
+            result(), result(), result(), result(), result(code=1, stderr="GPU runtime error"),
         ]):
             response = self.client.post("/api/training/start", json=self.body)
         self.assertEqual(response.status_code, 503)

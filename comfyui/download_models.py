@@ -1,4 +1,4 @@
-"""Download the three supported component packages into the repository's models folder."""
+"""Download the Qwen-Image and Z-Image component packages into the repository's models folder."""
 import hashlib
 import json
 import subprocess
@@ -40,7 +40,7 @@ def main():
     print(f"Model packages: {sum(item['size'] for item in items) / 1e9:.1f} GB total.")
     with ThreadPoolExecutor(max_workers=2) as pool:
         list(pool.map(download_model, items))
-    print("All models verified. Refresh Model Settings in the app.")
+    print("All models verified. Use the refresh icon beside Base model on the inference page.")
 
 
 if __name__ == "__main__":

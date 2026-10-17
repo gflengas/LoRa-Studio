@@ -16,16 +16,21 @@ class InferenceTests(unittest.TestCase):
         self.temp = tempfile.TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)
         self.output = Path(self.temp.name)
+        for name in ("gpu_operation", "watch_gpu"):
+            override = patch.object(comfy, name)
+            override.start()
+            self.addCleanup(override.stop)
         for module in (comfy, routes):
             override = patch.object(module, "INFERENCE_OUTPUT", self.output)
             override.start()
             self.addCleanup(override.stop)
         self.client = app.test_client()
-        self.body = {"modelId": "sd_xl_base_1.0.safetensors", "prompt": "A dog jumping over a red F1 car", "seed": 0}
+        self.body = {"modelId": "z-image-turbo", "prompt": "A portrait photograph", "seed": 0}
 
     def test_invalid_settings_do_not_reach_engine(self):
         with patch.object(comfy, "call_comfy") as engine:
-            for changes in ({"width": 513}, {"images": 5}, {"prompt": " "}, {"seed": -1}):
+            for changes in ({"width": 513}, {"images": 5}, {"prompt": " "}, {"seed": -1},
+                            {"negativePrompt": "blur"}, {"guidance": 7}, {"modelId": "unsupported"}):
                 result = self.client.post("/api/inference", json={**self.body, **changes})
                 self.assertEqual(result.status_code, 400)
             self.assertEqual(self.client.post("/api/inference", data="not json").status_code, 400)
@@ -39,7 +44,7 @@ class InferenceTests(unittest.TestCase):
 
     def test_submission_preserves_seed_zero_and_rejects_unknown_model(self):
         job_id = str(uuid4())
-        with patch.object(comfy, "get_models", return_value={"models": [{"id": "sd_xl_base_1.0.safetensors"}]}):
+        with patch.object(comfy, "get_models", return_value={"models": [{"id": "z-image-turbo"}]}):
             with patch.object(comfy, "call_comfy", return_value={"prompt_id": job_id}) as engine:
                 response = self.client.post("/api/inference", json={**self.body, "images": 2})
                 self.assertEqual(response.status_code, 202)

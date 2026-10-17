@@ -1,9 +1,4 @@
-import json
-import struct
-import tempfile
 import unittest
-from pathlib import Path
-from unittest.mock import patch
 
 from src.api.schemas import InferenceRequest
 from src.services import comfy_integration as comfy
@@ -14,27 +9,6 @@ class ComponentWorkflowTests(unittest.TestCase):
     def settings(self, model_id, **changes):
         return InferenceRequest(modelId=model_id, prompt="A portrait", **{
             **MODEL_PROFILES[model_id]["defaults"], **changes})
-
-    def test_profiles_require_all_complete_engine_visible_components(self):
-        profile = MODEL_PROFILES["z-image-turbo"]
-        with tempfile.TemporaryDirectory() as temp, patch.object(comfy, "MODELS_DIR", Path(temp)):
-            available = {category: [profile[category]] for category in ("diffusion_models", "text_encoders", "vae")}
-            header = json.dumps({"weight": {"shape": [1], "dtype": "F16", "data_offsets": [0, 2]}}).encode()
-            paths = []
-            for category, names in available.items():
-                path = Path(temp) / category / names[0]
-                path.parent.mkdir()
-                path.write_bytes(struct.pack("<Q", len(header)) + header + b"\0\0")
-                paths.append(path)
-            def engine(method, path):
-                return available.get(path.split("/")[-1], [])
-            with patch.object(comfy, "call_comfy", side_effect=engine):
-                self.assertEqual([m["id"] for m in comfy.get_models()["models"]], ["z-image-turbo"])
-                available["vae"] = []
-                self.assertEqual(comfy.get_models()["models"], [])
-                available["vae"] = [profile["vae"]]
-                paths[-1].write_bytes(struct.pack("<Q", len(header)) + header)
-                self.assertEqual(comfy.get_models()["models"], [])
 
     def test_each_workflow_links_resolve_and_outputs_match_polling_contract(self):
         for model_id in MODEL_PROFILES:
@@ -49,7 +23,7 @@ class ComponentWorkflowTests(unittest.TestCase):
             else:
                 self.assertEqual(graph["41"]["inputs"]["noise_seed"], 0)
             latent = graph["4"]["class_type"]
-            expected = {"z-image-turbo": "EmptySD3LatentImage", "flux-2-klein-base-4b": "EmptyFlux2LatentImage",
+            expected = {"z-image-turbo": "EmptySD3LatentImage",
                         "qwen-image-2.1-turbo": "EmptyLatentImage"}[model_id]
             self.assertEqual(latent, expected)
 
@@ -61,7 +35,7 @@ class ComponentWorkflowTests(unittest.TestCase):
         self.assertEqual(sigmas[-1], 0)
         self.assertTrue(all(a > b for a, b in zip(sigmas, sigmas[1:])))
         self.assertEqual(graph["30"]["inputs"]["negative"], ["2", 1])
-        for changes in ({"steps": 30}, {"guidance": 7}, {"negativePrompt": "blur"}):
+        for changes in ({"steps": 7}, {"steps": 30}):
             with self.assertRaises(ValueError):
                 comfy.create_workflow(self.settings("qwen-image-2.1-turbo", **changes), 42)
 

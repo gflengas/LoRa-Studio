@@ -7,40 +7,58 @@ import {
   Download,
   RotateCcw,
   Check,
-  Settings2,
+  RefreshCw,
   GraduationCap,
 } from '@lucide/vue';
 import type { ModelLibrary } from '../composables/useModels';
 import type { GeneratedImage, GenerationSettings } from '../types';
 import { generateImages } from '../api';
+import { useGpu } from '../composables/useGpu';
+const gpu = useGpu();
+const { busy: gpuBusy, message: gpuMessage } = gpu;
 const { library } = defineProps<{ library: ModelLibrary }>();
 const emit = defineEmits<{
-  models: [];
   train: [];
   notice: [message: string];
 }>();
-const { catalog, modelId, loraId, compatibleLoras, loading } = library;
+const {
+  catalog,
+  modelId,
+  loraId,
+  compatibleLoras,
+  loading,
+  error: modelError,
+} = library;
 const settings = ref<GenerationSettings>({
   prompt: '',
-  negativePrompt: '',
   strength: 0.8,
   width: 1024,
   height: 1024,
   images: 1,
-  steps: 30,
+  steps: 8,
   seed: null,
-  guidance: 7,
 });
 const selectedModel = computed(() =>
   catalog.value.models.find((model) => model.id === modelId.value),
 );
+const selectedLora = computed(() =>
+  compatibleLoras.value.find((lora) => lora.id === loraId.value),
+);
+function addTriggerWords() {
+  const missing =
+    selectedLora.value?.triggerWords.filter(
+      (word) =>
+        !settings.value.prompt.toLowerCase().includes(word.toLowerCase()),
+    ) || [];
+  settings.value.prompt = [missing.join(', '), settings.value.prompt.trim()]
+    .filter(Boolean)
+    .join(', ');
+}
 watch(
   modelId,
   () => {
     const model = selectedModel.value;
-    settings.value.steps = model?.defaults?.steps ?? 30;
-    settings.value.guidance = model?.defaults?.guidance ?? 7;
-    if (model?.negativePrompt === false) settings.value.negativePrompt = '';
+    settings.value.steps = model?.defaults.steps ?? 8;
   },
   { immediate: true },
 );
@@ -63,14 +81,26 @@ function imageUrl(value: string) {
 async function generate() {
   if (busy.value || loading.value) return;
   if (!settings.value.prompt.trim()) return;
+  if (!gpu.claim('inference')) return;
   busy.value = true;
   error.value = '';
   try {
+    const requestedModel = modelId.value;
+    const requestedLora = loraId.value;
     // Check the engine on Generate, including when discovery previously failed.
     const discoveryError = await library.refresh();
     if (discoveryError) throw discoveryError;
+    if (
+      (requestedModel && requestedModel !== modelId.value) ||
+      (requestedLora && requestedLora !== loraId.value)
+    )
+      throw new Error(
+        'The selected model or LoRA is no longer available. Select an available one and retry.',
+      );
     if (!canGenerate.value)
-      throw new Error('No supported model is available. Check Model Settings.');
+      throw new Error(
+        'No supported model is available. Refresh the model list.',
+      );
     const [width, height] = size.value.split('x').map(Number);
     const request = {
       ...settings.value,
@@ -105,6 +135,7 @@ async function generate() {
         : 'Generation failed. Please retry.';
   } finally {
     busy.value = false;
+    await gpu.releaseClaim();
   }
 }
 </script>
@@ -115,35 +146,67 @@ async function generate() {
       <fieldset class="stack-large" :disabled="busy">
         <div class="field">
           <label for="inference-model">Base model</label>
-          <select
-            id="inference-model"
-            v-model="modelId"
-            :disabled="loading || !catalog.models.length"
-          >
-            <option v-if="!catalog.models.length" value="">
-              No models available
-            </option>
-            <option
-              v-for="model in catalog.models"
-              :key="model.id"
-              :value="model.id"
+          <div class="model-selector">
+            <select
+              id="inference-model"
+              v-model="modelId"
+              :disabled="loading || !catalog.models.length"
             >
-              {{ model.name }}
-            </option>
-          </select>
+              <option v-if="!catalog.models.length" value="">
+                No models available
+              </option>
+              <option
+                v-for="model in catalog.models"
+                :key="model.id"
+                :value="model.id"
+              >
+                {{ model.name }}
+              </option>
+            </select>
+            <button
+              type="button"
+              class="icon-button"
+              aria-label="Refresh models"
+              title="Refresh models"
+              :disabled="loading"
+              @click="library.refresh"
+            >
+              <RefreshCw :class="{ spin: loading }" />
+            </button>
+          </div>
         </div>
         <div class="field">
           <label for="inference-lora">LoRA</label>
-          <select id="inference-lora" v-model="loraId">
-            <option value="">None</option>
-            <option
-              v-for="lora in compatibleLoras"
-              :key="lora.id"
-              :value="lora.id"
+          <div class="model-selector">
+            <select id="inference-lora" v-model="loraId" :disabled="loading">
+              <option value="">None</option>
+              <option
+                v-for="lora in compatibleLoras"
+                :key="lora.id"
+                :value="lora.id"
+              >
+                {{ lora.name }}
+              </option>
+            </select>
+            <button
+              type="button"
+              class="icon-button"
+              aria-label="Refresh LoRAs"
+              title="Refresh LoRAs"
+              :disabled="loading"
+              @click="library.refresh"
             >
-              {{ lora.name }}
-            </option>
-          </select>
+              <RefreshCw :class="{ spin: loading }" />
+            </button>
+          </div>
+          <button
+            v-if="selectedLora?.triggerWords.length"
+            type="button"
+            class="trigger-button"
+            @click="addTriggerWords"
+          >
+            Add trigger words: {{ selectedLora.triggerWords.join(', ') }}
+          </button>
         </div>
         <div class="strength">
           <label for="strength">LoRA strength</label>
@@ -168,19 +231,6 @@ async function generate() {
             required
           />
         </div>
-        <details>
-          <summary>Negative prompt</summary>
-          <div class="field details-body">
-            <label for="negative-prompt" class="sr-only">Negative prompt</label>
-            <textarea
-              id="negative-prompt"
-              :disabled="selectedModel?.negativePrompt === false"
-              v-model="settings.negativePrompt"
-              rows="3"
-              placeholder="What should the image avoid?"
-            />
-          </div>
-        </details>
         <div class="field-grid">
           <div class="field">
             <label for="image-size">Size</label>
@@ -226,42 +276,24 @@ async function generate() {
             />
           </div>
         </div>
-        <details>
-          <summary>Advanced options</summary>
-          <div class="field details-body">
-            <label for="guidance">Guidance scale</label>
-            <input
-              id="guidance"
-              :disabled="selectedModel?.fixedGuidance"
-              v-model.number="settings.guidance"
-              type="number"
-              min="0"
-              max="30"
-              step="0.1"
-              required
-            />
-          </div>
-        </details>
         <button
           class="button primary full"
-          :disabled="loading || busy || !settings.prompt.trim()"
+          :disabled="loading || busy || gpuBusy || !settings.prompt.trim()"
         >
           <Loader2 v-if="busy" class="spin" />
           <Play v-else />
           {{ busy ? `${generationStatus}…` : 'Generate Image' }}
         </button>
       </fieldset>
-      <div v-if="!canGenerate" class="notice">
-        <p>Local inference is not connected yet.</p>
-        <button
-          class="text-button inline"
-          type="button"
-          @click="emit('models')"
-        >
-          <Settings2 />
-          View available models
-        </button>
-      </div>
+      <p v-if="gpuBusy" class="muted" role="status">{{ gpuMessage }}</p>
+      <p v-if="modelError" class="notice" role="status">{{ modelError }}</p>
+      <p v-else-if="!canGenerate" class="notice" role="status">
+        {{
+          loading
+            ? 'Looking for models…'
+            : 'No supported models found. Add the model files and refresh above.'
+        }}
+      </p>
       <p v-else class="muted centered">Runs on this PC</p>
       <p v-if="error" class="error" role="alert">{{ error }}</p>
     </form>

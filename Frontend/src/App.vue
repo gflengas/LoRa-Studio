@@ -2,9 +2,9 @@
 import { computed, onMounted, onUnmounted, ref, watch } from 'vue';
 import { Brain, Sun, Moon, X } from '@lucide/vue';
 import ModelInfoForm from './components/ModelInfoForm.vue';
-import ModelSettingsPage from './components/ModelSettingsPage.vue';
 import InferencePage from './components/InferencePage.vue';
 import { useModels } from './composables/useModels';
+import { useGpu } from './composables/useGpu';
 import { defaultSettings, type ModelInfo } from './types';
 const pages = [
   {
@@ -12,12 +12,6 @@ const pages = [
     label: 'Inference',
     title: 'Image Inference',
     description: 'Create portraits with your local models and LoRAs',
-  },
-  {
-    id: 'models',
-    label: 'Model Settings',
-    title: 'Model Settings',
-    description: 'Manage the models and LoRAs available on this PC',
   },
   {
     id: 'training',
@@ -32,6 +26,9 @@ const page = computed(() => pages.find((page) => page.id === activeTab.value)!);
 const model = ref<ModelInfo>({ name: '', type: 'human', characteristics: {} });
 const settings = ref(defaultSettings());
 const library = useModels();
+const gpu = useGpu();
+onMounted(gpu.startPolling);
+onUnmounted(gpu.stopPolling);
 const connectionDialog = ref<HTMLDialogElement>();
 watch(library.connectionError, (message) => {
   if (message && !connectionDialog.value?.open)
@@ -139,18 +136,9 @@ function moveTab(event: KeyboardEvent) {
     >
       <InferencePage
         :library="library"
-        @models="activeTab = 'models'"
         @train="activeTab = 'training'"
         @notice="notice = $event"
       />
-    </section>
-    <section
-      v-show="activeTab === 'models'"
-      id="panel-models"
-      role="tabpanel"
-      aria-labelledby="tab-models"
-    >
-      <ModelSettingsPage :library="library" @use="activeTab = 'inference'" />
     </section>
     <section
       v-show="activeTab === 'training'"
@@ -158,11 +146,7 @@ function moveTab(event: KeyboardEvent) {
       role="tabpanel"
       aria-labelledby="tab-training"
     >
-      <ModelInfoForm
-        v-model="model"
-        v-model:settings="settings"
-        @notice="notice = $event"
-      />
+      <ModelInfoForm v-model="model" v-model:settings="settings" />
     </section>
   </main>
   <dialog

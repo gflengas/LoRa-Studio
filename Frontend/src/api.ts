@@ -6,6 +6,8 @@ import type {
   ModelCatalog,
   GenerationSettings,
   GenerationResult,
+  CaptioningResult,
+  TrainingModel,
 } from './types';
 
 const apiUrl = (import.meta.env.VITE_API_URL || '/api').replace(/\/$/, '');
@@ -14,6 +16,7 @@ export class ApiError extends Error {
   constructor(
     message: string,
     public status: number,
+    public code?: string,
   ) {
     super(message);
   }
@@ -26,12 +29,35 @@ async function request<T>(path: string, options: RequestInit): Promise<T> {
     throw new ApiError(
       data?.message || `Request failed (${response.status})`,
       response.status,
+      data?.code,
     );
   if (!data) throw new Error('The server returned an empty response.');
   return data as T;
 }
 
+export interface GpuStatus {
+  busy: boolean;
+  operation?: 'captioning' | 'training' | 'inference';
+  phase?: string;
+  message?: string;
+}
+
+export function fetchGpuStatus() {
+  return request<GpuStatus>('/gpu', { method: 'GET' });
+}
+
+function serializeModelInfo(model: ModelInfo) {
+  return {
+    ...model,
+    characteristics: Object.entries(model.characteristics)
+      .filter(([, value]) => value !== '')
+      .map(([key, value]) => `${key}: ${value}`)
+      .join(', '),
+  };
+}
+
 export async function startTraining(
+  modelId: string,
   datasetPath: string,
   model: ModelInfo,
   settings: TrainingSettings,
@@ -40,18 +66,18 @@ export async function startTraining(
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({
-      engine: 'local',
-      modelId: 'z-image-turbo',
-      modelInfo: {
-        ...model,
-        characteristics: Object.entries(model.characteristics)
-          .filter(([, value]) => value !== '')
-          .map(([key, value]) => `${key}: ${value}`)
-          .join(', '),
-      },
+      modelId,
+      modelInfo: serializeModelInfo(model),
       settings,
       datasetPath,
     }),
+  });
+}
+
+export function fetchTrainingModels() {
+  return request<{ models: TrainingModel[] }>('/training/models', {
+    method: 'GET',
+    signal: AbortSignal.timeout(15000),
   });
 }
 
@@ -70,6 +96,34 @@ export function fetchDatasetFolders(path = '') {
   return request<DatasetFolders>(
     `/training/folders?path=${encodeURIComponent(path)}`,
     { method: 'GET', signal: AbortSignal.timeout(15000) },
+  );
+}
+
+export function startCaptioning(
+  datasetPath: string,
+  model: ModelInfo,
+  overwrite: boolean,
+) {
+  return request<CaptioningResult>('/captioning/start', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      datasetPath,
+      modelInfo: serializeModelInfo(model),
+      overwrite,
+    }),
+  });
+}
+export function fetchCaptioning(id: string) {
+  return request<CaptioningResult>(`/captioning/${encodeURIComponent(id)}`, {
+    method: 'GET',
+    signal: AbortSignal.timeout(15000),
+  });
+}
+export function cancelCaptioning(id: string) {
+  return request<CaptioningResult>(
+    `/captioning/${encodeURIComponent(id)}/cancel`,
+    { method: 'POST' },
   );
 }
 

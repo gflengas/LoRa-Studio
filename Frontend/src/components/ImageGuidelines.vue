@@ -1,7 +1,6 @@
 <script setup lang="ts">
 import { ref } from 'vue';
 import { CheckCircle2, X } from '@lucide/vue';
-const emit = defineEmits<{ accept: [] }>();
 const dialog = ref<HTMLDialogElement>();
 defineExpose({ open: () => dialog.value?.showModal() });
 const sections = [
@@ -44,7 +43,6 @@ const sections = [
 ];
 function accept() {
   dialog.value?.close();
-  emit('accept');
 }
 </script>
 <template>

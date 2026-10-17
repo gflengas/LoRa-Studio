@@ -8,19 +8,6 @@ const optimizers = { adamw8bit: 'AdamW 8-bit', adamw: 'AdamW' };
 </script>
 <template>
   <div class="stack">
-    <div class="spread">
-      <label for="autoCaptioning">Generate descriptions with a local LLM</label>
-      <input
-        id="autoCaptioning"
-        aria-describedby="captioning-note"
-        v-model="settings.autoCaptioning"
-        type="checkbox"
-      />
-    </div>
-    <p class="muted" id="captioning-note">
-      Planned feature — not available yet. For now, leave this unchecked and
-      provide a matching .txt caption for each image.
-    </p>
     <div class="field">
       <label for="steps">Steps</label>
       <input

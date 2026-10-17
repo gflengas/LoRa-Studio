@@ -1,94 +1,79 @@
 import json
-import math
+from pathlib import Path
 import struct
 import tempfile
 import unittest
-from pathlib import Path
 from unittest.mock import patch
 
 from src.services import comfy_integration as comfy
+from src.services.comfy_workflows import MODEL_PROFILES
 
 
 class ModelDiscoveryTests(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)
-        self.root = Path(self.temp.name)
-        self.checkpoints = self.root / "checkpoints"
-        self.checkpoints.mkdir()
+        self.root = Path(self.temp.name) / "models"
         override = patch.object(comfy, "MODELS_DIR", self.root)
         override.start()
         self.addCleanup(override.stop)
-        self.shapes = {
-            "model.diffusion_model.input_blocks.0.0.weight": [320, 4, 3, 3],
-            "model.diffusion_model.input_blocks.4.1.transformer_blocks.0.attn2.to_k.weight": [640, 2048],
-            "conditioner.embedders.0.transformer.text_model.embeddings.token_embedding.weight": [49408, 768],
-            "conditioner.embedders.1.model.token_embedding.weight": [49408, 1280],
-            "first_stage_model.decoder.conv_out.weight": [3, 128, 3, 3],
-        }
+        self.available = {category: [] for category in ("diffusion_models", "text_encoders", "vae")}
+        for profile in MODEL_PROFILES.values():
+            for category in self.available:
+                self.available[category].append(profile[category])
+                self.component(category, profile[category])
+        self.available["loras"] = []
 
-    def checkpoint(self, name, shapes=None):
-        # Sparse fixtures represent signatures, without allocating real model weights.
-        header, offset = {}, 0
-        for key, shape in (self.shapes if shapes is None else shapes).items():
-            end = offset + math.prod(shape) * 2
-            header[key] = {"shape": shape, "dtype": "F16", "data_offsets": [offset, end]}
-            offset = end
-        encoded = json.dumps(header).encode()
-        path = self.checkpoints / name
+    def component(self, category, name):
+        header = json.dumps({"weight": {"shape": [1], "dtype": "F16", "data_offsets": [0, 2]}}).encode()
+        path = self.root / category / name
         path.parent.mkdir(parents=True, exist_ok=True)
-        with path.open("wb") as file:
-            file.write(struct.pack("<Q", len(encoded)))
-            file.write(encoded)
-            file.truncate(8 + len(encoded) + offset)
+        path.write_bytes(struct.pack("<Q", len(header)) + header + b"\0\0")
         return path
 
-    def discover(self, names):
-        with patch.object(comfy, "call_comfy", side_effect=lambda method, path: names if path == "/models/checkpoints" else []):
+    def discover(self):
+        def engine(method, path):
+            self.assertEqual(method, "GET")
+            return self.available[path.removeprefix("/models/")]
+        with patch.object(comfy, "call_comfy", side_effect=engine):
             return comfy.get_models()
 
-    def test_detects_multiple_models_with_arbitrary_names_and_subfolders(self):
-        self.checkpoint("portrait_v2.safetensors")
-        self.checkpoint("custom/another-name.safetensors")
-        self.checkpoint("not-in-engine.safetensors")
-        catalog = self.discover(["portrait_v2.safetensors", "custom/another-name.safetensors"])
-        self.assertEqual([item["id"] for item in catalog["models"]],
-                         ["custom/another-name.safetensors", "portrait_v2.safetensors"])
+    def test_only_complete_supported_packages_are_listed(self):
+        catalog = self.discover()
+        self.assertEqual([model["id"] for model in catalog["models"]],
+                         ["z-image-turbo", "qwen-image-2.1-turbo"])
         self.assertTrue(catalog["inferenceAvailable"])
-        self.assertEqual(catalog["models"][1]["name"], "portrait v2")
+        self.component("diffusion_models", "unrelated-model.safetensors")
+        self.available["diffusion_models"].append("unrelated-model.safetensors")
+        self.assertEqual(self.discover(), catalog)
 
-    def test_wrong_architecture_missing_components_and_inpainting_are_excluded(self):
-        self.checkpoint("named_sdxl_but_not_sdxl.safetensors", {"flux.weight": [4, 4]})
-        incomplete = dict(self.shapes)
-        del incomplete["first_stage_model.decoder.conv_out.weight"]
-        self.checkpoint("missing-vae.safetensors", incomplete)
-        inpainting = dict(self.shapes)
-        inpainting["model.diffusion_model.input_blocks.0.0.weight"] = [320, 9, 3, 3]
-        self.checkpoint("inpainting.safetensors", inpainting)
-        names = [path.name for path in self.checkpoints.iterdir()]
-        self.assertEqual(self.discover(names)["models"], [])
+    def test_files_must_be_visible_to_engine_and_present_on_disk(self):
+        profile = MODEL_PROFILES["z-image-turbo"]
+        self.available["vae"].remove(profile["vae"])
+        self.assertEqual([model["id"] for model in self.discover()["models"]], ["qwen-image-2.1-turbo"])
+        self.available["vae"].append(profile["vae"])
+        (self.root / "vae" / profile["vae"]).unlink()
+        self.assertEqual([model["id"] for model in self.discover()["models"]], ["qwen-image-2.1-turbo"])
 
-    def test_partial_corrupt_and_outside_files_do_not_break_discovery(self):
-        partial = self.checkpoint("partial.safetensors")
-        with partial.open("r+b") as file:
-            file.truncate(partial.stat().st_size - 1)
-        (self.checkpoints / "broken.safetensors").write_bytes(b"broken")
-        self.checkpoint("../outside.safetensors")
-        self.checkpoint("valid.safetensors")
-        names = ["partial.safetensors", "broken.safetensors", "../outside.safetensors", "valid.safetensors"]
-        self.assertEqual([item["id"] for item in self.discover(names)["models"]], ["valid.safetensors"])
-
-    def test_changes_and_removals_are_detected_without_restarting(self):
-        name = "new-model.safetensors"
-        self.assertFalse(self.discover([name])["inferenceAvailable"])
-        path = self.checkpoint(name)
-        self.assertTrue(self.discover([name])["inferenceAvailable"])
-        self.checkpoint(name, {"other.weight": [2, 2]})
-        self.assertFalse(self.discover([name])["inferenceAvailable"])
-        self.checkpoint(name)
-        self.assertTrue(self.discover([name])["inferenceAvailable"])
+    def test_corruption_replacement_and_removal_are_detected_without_restart(self):
+        profile = MODEL_PROFILES["qwen-image-2.1-turbo"]
+        path = self.root / "diffusion_models" / profile["diffusion_models"]
+        path.write_bytes(path.read_bytes()[:-1])
+        self.assertEqual([model["id"] for model in self.discover()["models"]], ["z-image-turbo"])
+        path.write_bytes(b"broken")
+        self.assertEqual([model["id"] for model in self.discover()["models"]], ["z-image-turbo"])
+        self.component("diffusion_models", profile["diffusion_models"])
+        self.assertEqual(len(self.discover()["models"]), 2)
         path.unlink()
-        self.assertFalse(self.discover([name])["inferenceAvailable"])
+        self.assertEqual([model["id"] for model in self.discover()["models"]], ["z-image-turbo"])
+
+    def test_symlink_outside_model_folder_is_excluded(self):
+        profile = MODEL_PROFILES["z-image-turbo"]
+        path = self.root / "vae" / profile["vae"]
+        outside = Path(self.temp.name) / "outside.safetensors"
+        path.replace(outside)
+        path.symlink_to(outside)
+        self.assertEqual([model["id"] for model in self.discover()["models"]], ["qwen-image-2.1-turbo"])
 
 
 if __name__ == "__main__":
