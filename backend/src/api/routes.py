@@ -1,13 +1,15 @@
 from flask import Blueprint, request, jsonify, send_from_directory, current_app
-from .schemas import LocalTrainingRequest, InferenceRequest, InferenceResponse, CaptioningRequest
+from .schemas import LocalTrainingRequest, InferenceRequest, InferenceResponse, CaptioningRequest, LoraRenameRequest
 from pydantic import ValidationError
 import httpx
 import re
-from src.services.comfy_integration import get_models, start_inference, get_inference_status
+from src.services.comfy_integration import (
+    get_models, start_inference, get_inference_status, rename_lora, delete_lora,
+)
 from src.config import INFERENCE_OUTPUT
 from src.services.ai_toolkit_integration import (
     train_LoRa_locally, get_training_status, cancel_training, get_training_models,
-    TrainingUnavailable, TrainingBusy,
+    get_training_sample_file, publish_training_checkpoint, TrainingUnavailable, TrainingBusy,
 )
 from src.services.llamacpp_integration import (
     start_captioning, get_captioning_status, cancel_captioning,
@@ -37,6 +39,25 @@ def list_models():
     except Exception:
         current_app.logger.exception("Could not read ComfyUI models")
         return jsonify(status="error", message="Could not read the ComfyUI model catalog."), 502
+
+
+@api.route('/loras/<path:lora_id>', methods=['PATCH'])
+def update_lora_name(lora_id):
+    try:
+        req = LoraRenameRequest.model_validate(request.get_json(silent=True))
+        return jsonify(rename_lora(lora_id, req.name))
+    except ValidationError as e:
+        return jsonify(status="error", message=e.errors()[0]["msg"]), 400
+    except FileNotFoundError:
+        return jsonify(status="error", message="LoRA not found."), 404
+
+
+@api.route('/loras/<path:lora_id>', methods=['DELETE'])
+def remove_lora(lora_id):
+    try:
+        return jsonify(delete_lora(lora_id))
+    except FileNotFoundError:
+        return jsonify(status="error", message="LoRA not found."), 404
 
 
 @api.route('/inference', methods=['POST'])
@@ -174,6 +195,25 @@ def training_status(job_id):
     except Exception:
         current_app.logger.exception("Could not read training status")
         return jsonify(status="error", message="Could not read training status. Check the backend logs."), 502
+
+
+@api.route('/training/<uuid:job_id>/samples/<filename>', methods=['GET'])
+def training_sample_image(job_id, filename):
+    try:
+        samples_dir, safe_name = get_training_sample_file(str(job_id), filename)
+        return send_from_directory(samples_dir, safe_name, max_age=3600)
+    except FileNotFoundError:
+        return jsonify(status="error", message="Sample image not found."), 404
+
+
+@api.route('/training/<uuid:job_id>/checkpoints/<int:step>/publish', methods=['POST'])
+def publish_checkpoint(job_id, step):
+    try:
+        return jsonify(publish_training_checkpoint(str(job_id), step))
+    except FileNotFoundError as e:
+        return jsonify(status="error", message=str(e)), 404
+    except ValueError as e:
+        return jsonify(status="error", message=str(e)), 400
 
 
 @api.route('/training/<uuid:job_id>/cancel', methods=['POST'])

@@ -92,6 +92,17 @@ export function cancelTraining(id: string) {
     method: 'POST',
   });
 }
+export function publishTrainingCheckpoint(id: string, step: number) {
+  return request<{
+    status: string;
+    step: number;
+    loraId: string;
+    loraPath: string;
+    job: TrainingResult;
+  }>(`/training/${encodeURIComponent(id)}/checkpoints/${step}/publish`, {
+    method: 'POST',
+  });
+}
 export function fetchDatasetFolders(path = '') {
   return request<DatasetFolders>(
     `/training/folders?path=${encodeURIComponent(path)}`,
@@ -127,8 +138,28 @@ export function cancelCaptioning(id: string) {
   );
 }
 
+function encodeLoraPath(id: string) {
+  return id.split('/').map(encodeURIComponent).join('/');
+}
+
 export async function fetchModels() {
   return request<ModelCatalog>('/models', { method: 'GET' });
+}
+export function renameLora(id: string, name: string) {
+  return request<{ status: string; id: string; name: string }>(
+    `/loras/${encodeLoraPath(id)}`,
+    {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ name }),
+    },
+  );
+}
+export function deleteLora(id: string) {
+  return request<{ status: string; id: string }>(
+    `/loras/${encodeLoraPath(id)}`,
+    { method: 'DELETE' },
+  );
 }
 export async function generateImages(
   modelId: string,

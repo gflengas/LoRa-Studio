@@ -641,3 +641,163 @@ a.button {
   font-size: 12px;
   line-height: 1.6;
 }
+.training-progress {
+  gap: 12px;
+}
+.training-step-count {
+  font-variant-numeric: tabular-nums;
+  font-weight: 500;
+}
+.training-metrics {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 10px;
+}
+.metric-tile {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding: 10px 12px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--surface);
+}
+.metric-label {
+  font-size: 12px;
+  color: var(--muted);
+}
+.metric-value {
+  font-size: 16px;
+  font-variant-numeric: tabular-nums;
+}
+.metric-sub {
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+}
+.training-snapshots {
+  padding-top: 8px;
+  border-top: 1px solid var(--border);
+}
+.snapshot-group {
+  gap: 10px;
+}
+.snapshot-grid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 10px;
+}
+.snapshot-thumb {
+  padding: 0;
+  border-radius: 8px;
+  overflow: hidden;
+  background: var(--surface);
+  aspect-ratio: 1 / 1;
+  transition: transform 0.12s ease, border-color 0.12s ease;
+}
+.snapshot-thumb:hover {
+  transform: translateY(-1px);
+  border-color: var(--fg);
+}
+.snapshot-thumb img {
+  display: block;
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+}
+.snapshot-lightbox {
+  max-width: min(92vw, 760px);
+  width: 100%;
+  padding: 16px;
+  border-radius: 12px;
+  background: var(--bg);
+  color: var(--fg);
+}
+.snapshot-lightbox::backdrop {
+  background: rgba(0, 0, 0, 0.72);
+}
+.snapshot-lightbox-img {
+  display: block;
+  width: 100%;
+  max-height: 75vh;
+  object-fit: contain;
+  border-radius: 8px;
+  background: var(--surface);
+}
+.snapshot-publish-btn {
+  padding: 4px 10px;
+  font-size: 12px;
+}
+.lora-meta-bar {
+  gap: 6px;
+}
+.lora-meta-text {
+  font-size: 12px;
+}
+.compact-icon-btn {
+  width: 28px;
+  height: 28px;
+  padding: 0;
+}
+.compact-btn {
+  padding: 4px 10px;
+  font-size: 12px;
+}
+.lora-inline-action {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+.lora-inline-action input {
+  flex: 1;
+  min-width: 140px;
+  padding: 5px 8px;
+  font-size: 13px;
+}
+.danger-btn {
+  color: var(--error);
+  border-color: var(--error);
+}
+.aspect-presets {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 6px;
+}
+.aspect-preset {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 1px;
+  padding: 6px 4px;
+  border-radius: 8px;
+  background: var(--surface);
+  font-size: 12px;
+  line-height: 1.25;
+  transition: border-color 0.12s ease, background 0.12s ease;
+}
+.aspect-preset span {
+  font-size: 11px;
+  color: var(--muted);
+  font-variant-numeric: tabular-nums;
+}
+.aspect-preset[aria-pressed='true'] {
+  background: var(--primary);
+  color: var(--on-primary);
+  border-color: var(--primary);
+}
+.aspect-preset[aria-pressed='true'] span {
+  color: var(--on-primary);
+  opacity: 0.8;
+}
+.inference-numeric-grid {
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+}
+@media (max-width: 720px) {
+  .training-metrics {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+  .snapshot-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}

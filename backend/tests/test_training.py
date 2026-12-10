@@ -218,7 +218,7 @@ class TrainingTests(unittest.TestCase):
     def test_portrait_preview_uses_subject_context_and_training_resolution(self):
         request = routes.LocalTrainingRequest.model_validate({
             **self.body,
-            "modelInfo": {"name": "flg1", "type": "human",
+            "modelInfo": {"name": "person_xyz", "type": "human",
                           "characteristics": "age: 30, gender: male, eyeColor: brown, bodyType: average, ethnicity: white"},
             "settings": {"resolution": "768"},
         })
@@ -228,13 +228,13 @@ class TrainingTests(unittest.TestCase):
         prompts = config["sample"]["prompts"]
         self.assertEqual(len(prompts), 3)
         for prompt in prompts:
-            self.assertIn("flg1, a 30-year-old white man with brown eyes and an average build", prompt)
+            self.assertIn("person_xyz, a 30-year-old white man with brown eyes and an average build", prompt)
             self.assertNotIn("eyeColor:", prompt)
 
     def test_phase_a_quality_options_and_dop_disables_cached_embeddings(self):
         request = routes.LocalTrainingRequest.model_validate({
             **self.body,
-            "modelInfo": {"name": "flg1", "type": "human"},
+            "modelInfo": {"name": "person_xyz", "type": "human"},
             "settings": {
                 "loraRank": 16,
                 "loraAlpha": 8,
@@ -346,6 +346,87 @@ class TrainingTests(unittest.TestCase):
             response = self.client.get(job["trainingUrl"])
         self.assertEqual(response.json["status"], "failed")
         self.assertNotIn("modelUrl", response.json)
+
+    def test_training_samples_grouped_by_step_and_served_safely(self):
+        job, _ = self.start()
+        samples_dir = training.TRAINING_OUTPUT / job["trainingId"] / job["name"] / "samples"
+        samples_dir.mkdir(parents=True)
+        (samples_dir / ".thumbs").mkdir()
+        (samples_dir / ".hidden.jpg").write_bytes(b"hidden")
+        (samples_dir / "notes.txt").write_text("ignore")
+        outside = self.root / "secret.jpg"
+        outside.write_bytes(b"secret")
+        (samples_dir / "1796916667997__000000300_2.jpg").symlink_to(outside)
+        for name, color in (
+            ("1796916659620__000000300_1.jpg", "green"),
+            ("1796916651215__000000300_0.jpg", "red"),
+            ("1796917454512__000000600_0.jpg", "blue"),
+        ):
+            Image.new("RGB", (64, 64), color).save(samples_dir / name)
+
+        state = {"Running": True, "Status": "running", "ExitCode": 0}
+        with patch.object(training, "call_docker", side_effect=[result(json.dumps(state)), result("running")]):
+            response = self.client.get(job["trainingUrl"])
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.json["samples"], [
+            {
+                "step": 300,
+                "images": [
+                    {
+                        "filename": "1796916651215__000000300_0.jpg",
+                        "url": f"/api/training/{job['trainingId']}/samples/1796916651215__000000300_0.jpg",
+                        "promptIndex": 0,
+                    },
+                    {
+                        "filename": "1796916659620__000000300_1.jpg",
+                        "url": f"/api/training/{job['trainingId']}/samples/1796916659620__000000300_1.jpg",
+                        "promptIndex": 1,
+                    },
+                ],
+                "checkpointAvailable": False,
+                "publishedLoraId": None,
+            },
+            {
+                "step": 600,
+                "images": [
+                    {
+                        "filename": "1796917454512__000000600_0.jpg",
+                        "url": f"/api/training/{job['trainingId']}/samples/1796917454512__000000600_0.jpg",
+                        "promptIndex": 0,
+                    },
+                ],
+                "checkpointAvailable": False,
+                "publishedLoraId": None,
+            },
+        ])
+
+        ok = self.client.get(f"/api/training/{job['trainingId']}/samples/1796916651215__000000300_0.jpg")
+        self.assertEqual(ok.status_code, 200)
+        self.assertEqual(ok.mimetype, "image/jpeg")
+        ok.close()
+        for bad in ("1796916667997__000000300_2.jpg", "notes.txt", ".hidden.jpg", "missing__000000300_0.jpg"):
+            res = self.client.get(f"/api/training/{job['trainingId']}/samples/{bad}")
+            self.assertEqual(res.status_code, 404)
+
+    def test_publish_intermediate_checkpoint_to_loras(self):
+        job, _ = self.start()
+        out_dir = training.TRAINING_OUTPUT / job["trainingId"] / job["name"]
+        samples_dir = out_dir / "samples"
+        samples_dir.mkdir(parents=True)
+        Image.new("RGB", (64, 64), "red").save(samples_dir / "1796916651215__000000300_0.jpg")
+        ckpt = out_dir / f"{job['name']}_000000300.safetensors"
+        ckpt.write_bytes(b"checkpoint-step-300-weights")
+
+        missing = self.client.post(f"/api/training/{job['trainingId']}/checkpoints/600/publish")
+        self.assertEqual(missing.status_code, 404)
+
+        published = self.client.post(f"/api/training/{job['trainingId']}/checkpoints/300/publish")
+        self.assertEqual(published.status_code, 200, published.json)
+        expected_id = f"{job['trainingId']}_step300.safetensors"
+        self.assertEqual(published.json["loraId"], expected_id)
+        self.assertEqual((training.MODELS_DIR / "loras" / expected_id).read_bytes(), ckpt.read_bytes())
+        self.assertEqual(published.json["job"]["samples"][0]["checkpointAvailable"], True)
+        self.assertEqual(published.json["job"]["samples"][0]["publishedLoraId"], expected_id)
 
 
 if __name__ == "__main__":

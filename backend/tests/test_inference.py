@@ -29,12 +29,20 @@ class InferenceTests(unittest.TestCase):
 
     def test_invalid_settings_do_not_reach_engine(self):
         with patch.object(comfy, "call_comfy") as engine:
-            for changes in ({"width": 513}, {"images": 5}, {"prompt": " "}, {"seed": -1},
+            for changes in ({"width": 513}, {"width": 1280, "height": 1280}, {"images": 5}, {"prompt": " "}, {"seed": -1},
                             {"negativePrompt": "blur"}, {"guidance": 7}, {"modelId": "unsupported"}):
                 result = self.client.post("/api/inference", json={**self.body, **changes})
                 self.assertEqual(result.status_code, 400)
             self.assertEqual(self.client.post("/api/inference", data="not json").status_code, 400)
             engine.assert_not_called()
+
+    def test_portrait_and_landscape_aspect_presets_are_accepted(self):
+        job_id = str(uuid4())
+        with patch.object(comfy, "get_models", return_value={"models": [{"id": "z-image-turbo"}]}), \
+                patch.object(comfy, "call_comfy", return_value={"prompt_id": job_id}):
+            for width, height in ((832, 1216), (896, 1152), (1216, 832)):
+                res = self.client.post("/api/inference", json={**self.body, "width": width, "height": height})
+                self.assertEqual(res.status_code, 202, res.json)
 
     def test_stopped_engine_returns_actionable_error(self):
         with patch.object(comfy, "call_comfy", side_effect=httpx.ConnectError("offline")):

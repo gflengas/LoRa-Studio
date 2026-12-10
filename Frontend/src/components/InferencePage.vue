@@ -9,10 +9,13 @@ import {
   Check,
   RefreshCw,
   GraduationCap,
+  Pencil,
+  Trash2,
+  X,
 } from '@lucide/vue';
 import type { ModelLibrary } from '../composables/useModels';
-import type { GeneratedImage, GenerationSettings } from '../types';
-import { generateImages } from '../api';
+import type { GeneratedImage, GenerationSettings, LocalLora } from '../types';
+import { generateImages, renameLora, deleteLora } from '../api';
 import { useGpu } from '../composables/useGpu';
 const gpu = useGpu();
 const { busy: gpuBusy, message: gpuMessage } = gpu;
@@ -41,9 +44,107 @@ const settings = ref<GenerationSettings>({
 const selectedModel = computed(() =>
   catalog.value.models.find((model) => model.id === modelId.value),
 );
+const sortedLoras = computed(() =>
+  [...compatibleLoras.value].sort((a, b) => {
+    const ta = a.createdAt ? Date.parse(a.createdAt) : 0;
+    const tb = b.createdAt ? Date.parse(b.createdAt) : 0;
+    if (tb !== ta) return tb - ta;
+    return a.name.localeCompare(b.name);
+  }),
+);
 const selectedLora = computed(() =>
   compatibleLoras.value.find((lora) => lora.id === loraId.value),
 );
+
+function formatLoraDate(iso?: string) {
+  if (!iso) return '';
+  const date = new Date(iso);
+  if (Number.isNaN(date.getTime())) return '';
+  return date.toLocaleDateString([], { month: 'short', day: 'numeric' });
+}
+
+function formatLoraMeta(lora: LocalLora) {
+  const parts: string[] = [];
+  if (lora.steps) parts.push(`${lora.steps} steps`);
+  if (lora.resolution) parts.push(`${lora.resolution}px`);
+  const dateText = formatLoraDate(lora.createdAt);
+  if (dateText) parts.push(dateText);
+  if (!lora.steps && lora.sizeMb) parts.push(`${lora.sizeMb} MB`);
+  return parts.join(' · ');
+}
+
+function formatLoraOption(lora: LocalLora) {
+  const meta = formatLoraMeta(lora);
+  return meta ? `${lora.name} — ${meta}` : lora.name;
+}
+
+const renaming = ref(false);
+const renameValue = ref('');
+const confirmingDelete = ref(false);
+const managingLora = ref(false);
+const loraManageError = ref('');
+
+watch(loraId, () => {
+  renaming.value = false;
+  confirmingDelete.value = false;
+  loraManageError.value = '';
+});
+
+function startRename() {
+  if (!selectedLora.value) return;
+  confirmingDelete.value = false;
+  loraManageError.value = '';
+  renameValue.value = selectedLora.value.name;
+  renaming.value = true;
+}
+
+async function saveRename() {
+  const target = selectedLora.value;
+  const trimmed = renameValue.value.trim();
+  if (!target || !trimmed || managingLora.value) return;
+  managingLora.value = true;
+  loraManageError.value = '';
+  try {
+    await renameLora(target.id, trimmed);
+    renaming.value = false;
+    await library.refresh();
+    emit('notice', `Renamed LoRA to "${trimmed}"`);
+  } catch (cause) {
+    loraManageError.value =
+      cause instanceof Error ? cause.message : 'Could not rename LoRA.';
+  } finally {
+    managingLora.value = false;
+  }
+}
+
+async function confirmDeleteLora() {
+  const target = selectedLora.value;
+  if (!target || managingLora.value) return;
+  managingLora.value = true;
+  loraManageError.value = '';
+  try {
+    await deleteLora(target.id);
+    confirmingDelete.value = false;
+    loraId.value = '';
+    await library.refresh();
+    emit('notice', `Deleted LoRA "${target.name}"`);
+  } catch (cause) {
+    loraManageError.value =
+      cause instanceof Error ? cause.message : 'Could not delete LoRA.';
+  } finally {
+    managingLora.value = false;
+  }
+}
+
+const aspectPresets = [
+  { label: '1:1', sub: '1024×1024', value: '1024x1024' },
+  { label: '4:5', sub: '896×1152', value: '896x1152' },
+  { label: '2:3', sub: '832×1216', value: '832x1216' },
+  { label: '3:4', sub: '768×1024', value: '768x1024' },
+  { label: '3:2', sub: '1216×832', value: '1216x832' },
+  { label: '4:3', sub: '1024×768', value: '1024x768' },
+  { label: 'Fast', sub: '512×512', value: '512x512' },
+];
 function addTriggerWords() {
   const missing =
     selectedLora.value?.triggerWords.filter(
@@ -181,11 +282,11 @@ async function generate() {
             <select id="inference-lora" v-model="loraId" :disabled="loading">
               <option value="">None</option>
               <option
-                v-for="lora in compatibleLoras"
+                v-for="lora in sortedLoras"
                 :key="lora.id"
                 :value="lora.id"
               >
-                {{ lora.name }}
+                {{ formatLoraOption(lora) }}
               </option>
             </select>
             <button
@@ -198,6 +299,91 @@ async function generate() {
             >
               <RefreshCw :class="{ spin: loading }" />
             </button>
+          </div>
+          <div v-if="selectedLora" class="lora-meta-bar stack">
+            <div class="spread">
+              <span class="muted lora-meta-text">
+                {{ formatLoraMeta(selectedLora) || selectedLora.id }}
+                <template v-if="selectedLora.sizeMb && selectedLora.steps">
+                  · {{ selectedLora.sizeMb }} MB
+                </template>
+              </span>
+              <div class="inline">
+                <button
+                  type="button"
+                  class="icon-button compact-icon-btn"
+                  aria-label="Rename LoRA"
+                  title="Rename LoRA"
+                  :disabled="busy || managingLora"
+                  @click="startRename"
+                >
+                  <Pencil :size="14" />
+                </button>
+                <button
+                  type="button"
+                  class="icon-button compact-icon-btn"
+                  aria-label="Delete LoRA"
+                  title="Delete LoRA"
+                  :disabled="busy || managingLora"
+                  @click="
+                    renaming = false;
+                    confirmingDelete = !confirmingDelete;
+                  "
+                >
+                  <Trash2 :size="14" />
+                </button>
+              </div>
+            </div>
+            <div v-if="renaming" class="lora-inline-action">
+              <input
+                v-model="renameValue"
+                type="text"
+                maxlength="120"
+                placeholder="New LoRA name"
+                :disabled="managingLora"
+                @keydown.enter.prevent="saveRename"
+                @keydown.escape.prevent="renaming = false"
+              />
+              <button
+                type="button"
+                class="button primary compact-btn"
+                :disabled="managingLora || !renameValue.trim()"
+                @click="saveRename"
+              >
+                Save
+              </button>
+              <button
+                type="button"
+                class="icon-button compact-icon-btn"
+                aria-label="Cancel rename"
+                :disabled="managingLora"
+                @click="renaming = false"
+              >
+                <X :size="14" />
+              </button>
+            </div>
+            <div v-else-if="confirmingDelete" class="lora-inline-action">
+              <span class="muted">Delete "{{ selectedLora.name }}"?</span>
+              <button
+                type="button"
+                class="button outline danger-btn compact-btn"
+                :disabled="managingLora"
+                @click="confirmDeleteLora"
+              >
+                {{ managingLora ? 'Deleting…' : 'Delete' }}
+              </button>
+              <button
+                type="button"
+                class="button outline compact-btn"
+                :disabled="managingLora"
+                @click="confirmingDelete = false"
+              >
+                Cancel
+              </button>
+            </div>
+            <p v-if="loraManageError" class="error" role="alert">
+              {{ loraManageError }}
+            </p>
           </div>
           <button
             v-if="selectedLora?.triggerWords.length"
@@ -231,16 +417,23 @@ async function generate() {
             required
           />
         </div>
-        <div class="field-grid">
-          <div class="field">
-            <label for="image-size">Size</label>
-            <select id="image-size" v-model="size">
-              <option value="1024x1024">1024 × 1024</option>
-              <option value="768x1024">768 × 1024</option>
-              <option value="1024x768">1024 × 768</option>
-              <option value="512x512">512 × 512</option>
-            </select>
+        <div class="field">
+          <label>Aspect Ratio &amp; Size</label>
+          <div class="aspect-presets" role="group" aria-label="Aspect ratio presets">
+            <button
+              v-for="preset in aspectPresets"
+              :key="preset.value"
+              type="button"
+              class="aspect-preset"
+              :aria-pressed="size === preset.value"
+              @click="size = preset.value"
+            >
+              <strong>{{ preset.label }}</strong>
+              <span>{{ preset.sub }}</span>
+            </button>
           </div>
+        </div>
+        <div class="field-grid inference-numeric-grid">
           <div class="field">
             <label for="image-count">Images</label>
             <input

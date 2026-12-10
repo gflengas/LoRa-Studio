@@ -6,11 +6,12 @@ import secrets
 import struct
 import tempfile
 from collections import Counter
+from datetime import datetime, timezone
 from functools import lru_cache
 from uuid import UUID, uuid4
 
 import httpx
-from src.config import COMFYUI_URL, MODELS_DIR, INFERENCE_OUTPUT
+from src.config import COMFYUI_URL, MODELS_DIR, INFERENCE_OUTPUT, TRAINING_DIR
 from src.services.comfy_workflows import MODEL_PROFILES, create_workflow
 from src.services.gpu_resources import gpu_operation, watch_gpu
 
@@ -93,21 +94,55 @@ def lora_base_model(header):
     return next(iter(families)) if pairs and len(families) == 1 and matched == matrices else None
 
 
+JOB_LORA_STEM_RE = re.compile(r"^([0-9a-f-]{36})(?:_step(\d+))?$", re.IGNORECASE)
+
+
+def _read_json_sidecar(path, max_bytes=1024**2):
+    try:
+        if not path.is_symlink() and path.is_file() and path.stat().st_size <= max_bytes:
+            data = json.loads(path.read_text(encoding="utf-8"))
+            if isinstance(data, dict):
+                return data
+    except (OSError, ValueError):
+        pass
+    return {}
+
+
+def _training_job_metadata(stem):
+    match = JOB_LORA_STEM_RE.fullmatch(stem)
+    if not match:
+        return {}
+    job_id = match.group(1)
+    checkpoint_step = int(match.group(2)) if match.group(2) else None
+    job_path = TRAINING_DIR / job_id / "job.json"
+    job = _read_json_sidecar(job_path, max_bytes=2 * 1024 * 1024)
+    if not job:
+        return {"trainingId": job_id, **({"checkpointStep": checkpoint_step, "steps": checkpoint_step} if checkpoint_step else {})}
+    settings = job.get("settings") if isinstance(job.get("settings"), dict) else {}
+    total_steps = job.get("steps") or settings.get("steps")
+    meta = {"trainingId": job_id}
+    if checkpoint_step is not None:
+        meta["checkpointStep"] = checkpoint_step
+        meta["steps"] = checkpoint_step
+    elif isinstance(total_steps, int) and total_steps > 0:
+        meta["steps"] = total_steps
+    if isinstance(total_steps, int) and total_steps > 0:
+        meta["totalSteps"] = total_steps
+    resolution = settings.get("resolution")
+    if isinstance(resolution, str) and resolution.strip():
+        meta["resolution"] = resolution.strip()
+    return meta
+
+
 def lora_details(path, header):
     metadata = header.get("__metadata__", {})
     if not isinstance(metadata, dict):
         metadata = {}
-    info = {}
+    custom = _read_json_sidecar(path.with_suffix(".meta.json"), max_bytes=64 * 1024)
     # Optional standard Civitai metadata supplies its display name and triggers.
-    sidecar = path.with_suffix(".civitai.info")
-    try:
-        if not sidecar.is_symlink() and sidecar.is_file() and sidecar.stat().st_size <= 1024**2:
-            data = json.loads(sidecar.read_text(encoding="utf-8"))
-            if isinstance(data, dict):
-                info = data
-    except (OSError, ValueError):
-        pass
-    name = info.get("name") or metadata.get("modelspec.title") or metadata.get("ss_output_name") or path.stem
+    info = _read_json_sidecar(path.with_suffix(".civitai.info"))
+    has_custom_name = isinstance(custom.get("name"), str) and bool(custom["name"].strip())
+    name = (custom.get("name") if has_custom_name else None) or info.get("name") or metadata.get("modelspec.title") or metadata.get("ss_output_name") or path.stem
     if not isinstance(name, str):
         name = path.stem
     words = info.get("trainedWords") or metadata.get("modelspec.trigger_phrase") or []
@@ -127,7 +162,7 @@ def lora_details(path, header):
         words = []
     words = list(dict.fromkeys(word.strip(" ,.\n\t") for word in words
                                if isinstance(word, str) and 0 < len(word.strip(" ,.\n\t")) <= 128))[:8]
-    return name.strip()[:256], words
+    return name.strip()[:256], words, has_custom_name
 
 
 def get_loras(filenames):
@@ -143,8 +178,20 @@ def get_loras(filenames):
             base_model = lora_base_model(header)
             if not base_model:
                 continue
-            label, words = lora_details(path, header)
-            loras.append({"id": name, "name": label, "baseModelId": base_model, "triggerWords": words})
+            label, words, has_custom_name = lora_details(path, header)
+            training_meta = _training_job_metadata(path.stem)
+            if training_meta.get("checkpointStep") and not has_custom_name:
+                label = f"{label} (step {training_meta['checkpointStep']})"
+            entry = {
+                "id": name,
+                "name": label,
+                "baseModelId": base_model,
+                "triggerWords": words,
+                "createdAt": datetime.fromtimestamp(stat.st_mtime, tz=timezone.utc).isoformat(),
+                "sizeMb": round(stat.st_size / (1024 * 1024), 1),
+                **training_meta,
+            }
+            loras.append(entry)
         except OSError:
             continue
     counts = Counter(lora["name"] for lora in loras)
@@ -152,6 +199,43 @@ def get_loras(filenames):
         if counts[lora["name"]] > 1:
             lora["name"] += f" ({Path(lora['id']).stem[:8]})"
     return loras
+
+
+def _resolve_lora_path(lora_id):
+    if not lora_id or "\0" in lora_id or Path(lora_id).is_absolute():
+        raise FileNotFoundError("LoRA not found.")
+    root = (MODELS_DIR / "loras").resolve()
+    candidate = root / lora_id
+    if candidate.is_symlink() or candidate.suffix.lower() != ".safetensors":
+        raise FileNotFoundError("LoRA not found.")
+    resolved = candidate.resolve()
+    if not resolved.is_relative_to(root) or not resolved.is_file():
+        raise FileNotFoundError("LoRA not found.")
+    return root, resolved
+
+
+def rename_lora(lora_id, new_name):
+    _, path = _resolve_lora_path(lora_id)
+    meta_path = path.with_suffix(".meta.json")
+    existing = _read_json_sidecar(meta_path, max_bytes=64 * 1024)
+    existing["name"] = new_name.strip()[:120]
+    temporary = meta_path.with_suffix(".meta.tmp")
+    temporary.write_text(json.dumps(existing, indent=2), encoding="utf-8")
+    temporary.replace(meta_path)
+    return {"status": "renamed", "id": lora_id, "name": existing["name"]}
+
+
+def delete_lora(lora_id):
+    root, path = _resolve_lora_path(lora_id)
+    path.unlink()
+    for suffix in (".meta.json", ".civitai.info"):
+        sidecar = path.with_suffix(suffix)
+        try:
+            if not sidecar.is_symlink() and sidecar.is_file() and sidecar.resolve().is_relative_to(root):
+                sidecar.unlink()
+        except OSError:
+            pass
+    return {"status": "deleted", "id": lora_id}
 
 
 def get_models():

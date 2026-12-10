@@ -191,9 +191,9 @@ class CaptioningTests(unittest.TestCase):
         )
         self.assertEqual(format_subject_description("item", "purpose: Espresso machine"), "an espresso machine")
         self.assertEqual(format_subject_description("item", ""), "an object")
-        prompt = description_prompt("flg1", "human", "")
-        self.assertIn('"A photo of flg1, a person"', prompt)
-        self.assertNotIn("flg1, ,", prompt)
+        prompt = description_prompt("person_xyz", "human", "")
+        self.assertIn('"A photo of person_xyz, a person"', prompt)
+        self.assertNotIn("person_xyz, ,", prompt)
 
     def test_interrupted_job_reports_failure_and_keeps_saved_captions(self):
         self.image("a.png")

@@ -309,11 +309,134 @@ def train_LoRa_locally(req):
         return {key: value for key, value in job.items() if key != "container"}
 
 
+SAMPLE_FILENAME_RE = re.compile(r"^(\d+)__(\d+)_(\d+)\.(jpg|jpeg|png|webp)$", re.IGNORECASE)
+
+
+def _job_output_dir(job_id, job):
+    output_root = TRAINING_OUTPUT.resolve()
+    directory = (output_root / job_id / job["name"]).resolve()
+    if not directory.is_relative_to(output_root):
+        raise FileNotFoundError("Invalid training output directory.")
+    return directory
+
+
+def _samples_dir(job_id, job):
+    return _job_output_dir(job_id, job) / "samples"
+
+
+def _find_checkpoint_artifact(job_id, job, step):
+    if step <= 0:
+        return None
+    out_dir = _job_output_dir(job_id, job)
+    candidates = [out_dir / f"{job['name']}_{step:09d}.safetensors"]
+    if step == job.get("steps"):
+        candidates.append(out_dir / f"{job['name']}.safetensors")
+    for candidate in candidates:
+        try:
+            if (not candidate.is_symlink() and candidate.is_file()
+                    and candidate.resolve().is_relative_to(out_dir)
+                    and candidate.stat().st_size > 8):
+                return candidate
+        except OSError:
+            continue
+    return None
+
+
+def _published_checkpoint_id(job_id, job, step):
+    loras_dir = (MODELS_DIR / "loras").resolve()
+    if step == job.get("steps"):
+        final_target = loras_dir / f"{job_id}.safetensors"
+        if final_target.is_file() and not final_target.is_symlink():
+            return final_target.name
+    step_target = loras_dir / f"{job_id}_step{step}.safetensors"
+    if step_target.is_file() and not step_target.is_symlink():
+        return step_target.name
+    return None
+
+
+def list_training_samples(job_id, job=None):
+    job = job or read_job(job_id)
+    samples_dir = _samples_dir(job_id, job)
+    if not samples_dir.is_dir() or samples_dir.is_symlink():
+        return []
+    grouped = {}
+    for entry in samples_dir.iterdir():
+        if entry.name.startswith(".") or entry.is_symlink() or not entry.is_file():
+            continue
+        match = SAMPLE_FILENAME_RE.fullmatch(entry.name)
+        if not match:
+            continue
+        timestamp = int(match.group(1))
+        step = int(match.group(2))
+        prompt_index = int(match.group(3))
+        grouped.setdefault(step, []).append((
+            prompt_index,
+            timestamp,
+            {
+                "filename": entry.name,
+                "url": f"/api/training/{job_id}/samples/{entry.name}",
+                "promptIndex": prompt_index,
+            },
+        ))
+    return [
+        {
+            "step": step,
+            "images": [item[2] for item in sorted(entries, key=lambda row: (row[0], row[1]))],
+            "checkpointAvailable": _find_checkpoint_artifact(job_id, job, step) is not None,
+            "publishedLoraId": _published_checkpoint_id(job_id, job, step),
+        }
+        for step, entries in sorted(grouped.items())
+    ]
+
+
+def publish_training_checkpoint(job_id, step):
+    if step <= 0:
+        raise ValueError("Step must be a positive integer.")
+    with training_lock():
+        job = read_job(job_id)
+        artifact = _find_checkpoint_artifact(job_id, job, step)
+        if artifact is None:
+            raise FileNotFoundError(f"Checkpoint for step {step} is not available.")
+        if step == job.get("steps") and artifact.name == f"{job['name']}.safetensors":
+            dest_name = f"{job_id}.safetensors"
+        else:
+            dest_name = f"{job_id}_step{step}.safetensors"
+        destination = (MODELS_DIR / "loras").resolve() / dest_name
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        temporary = destination.with_suffix(".part")
+        shutil.copyfile(artifact, temporary)
+        temporary.replace(destination)
+        return {
+            "status": "published",
+            "step": step,
+            "loraId": destination.name,
+            "loraPath": str(destination.resolve()),
+            "job": _public_job(job),
+        }
+
+
+def get_training_sample_file(job_id, filename):
+    if not SAMPLE_FILENAME_RE.fullmatch(filename):
+        raise FileNotFoundError("Sample image not found.")
+    job = read_job(job_id)
+    samples_dir = _samples_dir(job_id, job)
+    target = samples_dir / filename
+    if target.is_symlink() or not target.is_file() or not target.resolve().is_relative_to(samples_dir):
+        raise FileNotFoundError("Sample image not found.")
+    return samples_dir, filename
+
+
+def _public_job(job):
+    payload = {key: value for key, value in job.items() if key != "container"}
+    payload["samples"] = list_training_samples(job["trainingId"], job)
+    return payload
+
+
 def get_training_status(job_id):
     with training_lock():
         job = read_job(job_id)
         if job["status"] in {"completed", "cancelled"} or job.get("finished"):
-            return {key: value for key, value in job.items() if key != "container"}
+            return _public_job(job)
         state_result = call_docker("inspect", "--format", "{{json .State}}", job["container"])
         if state_result.returncode:
             # A stopped daemon is not evidence that the job failed.
@@ -343,14 +466,14 @@ def get_training_status(job_id):
                 else:
                     job["message"] = state.get("Error") or "Training exited without a final LoRA. Check the logs."
         write_job(job)
-        return {key: value for key, value in job.items() if key != "container"}
+        return _public_job(job)
 
 
 def cancel_training(job_id):
     with training_lock():
         job = read_job(job_id)
         if job["status"] in {"completed", "cancelled"} or job.get("finished"):
-            return {key: value for key, value in job.items() if key != "container"}
+            return _public_job(job)
         container = job["container"]
     stopped = call_docker("stop", "--time", "15", container, timeout=25)
     if stopped.returncode:
@@ -360,4 +483,4 @@ def cancel_training(job_id):
         if not (job["status"] in {"completed", "cancelled"} or job.get("finished")):
             job.update(status="cancelled", finished=True)
             write_job(job)
-        return {key: value for key, value in job.items() if key != "container"}
+        return _public_job(job)

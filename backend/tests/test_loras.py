@@ -127,6 +127,33 @@ class LoraTests(unittest.TestCase):
                 saved = json.loads((self.root / "output" / f"{response.json['jobId']}.json").read_text())
                 self.assertEqual((saved["settings"]["loraId"], saved["settings"]["strength"]), ("styles/example.safetensors", 0.65))
 
+    def test_lora_training_metadata_rename_and_delete(self):
+        job_id = "11111111-2222-3333-4444-555555555555"
+        jobs_dir = self.root / "jobs"
+        (jobs_dir / job_id).mkdir(parents=True)
+        (jobs_dir / job_id / "job.json").write_text(json.dumps({
+            "trainingId": job_id, "steps": 1500, "settings": {"resolution": "768"},
+        }))
+        path = self.adapter(f"{job_id}_step1200.safetensors", metadata={"ss_output_name": "sample_subject"})
+        with patch.object(comfy, "TRAINING_DIR", jobs_dir):
+            lora = comfy.get_loras([path.name])[0]
+            self.assertEqual(lora["name"], "sample_subject (step 1200)")
+            self.assertEqual((lora["steps"], lora["totalSteps"], lora["resolution"], lora["checkpointStep"]),
+                             (1200, 1500, "768", 1200))
+            self.assertIn("createdAt", lora)
+            self.assertGreaterEqual(lora["sizeMb"], 0.0)
+
+            renamed = self.client.patch(f"/api/loras/{path.name}", json={"name": "Portrait v1"})
+            self.assertEqual(renamed.status_code, 200, renamed.json)
+            self.assertEqual(comfy.get_loras([path.name])[0]["name"], "Portrait v1")
+            self.assertEqual(self.client.patch(f"/api/loras/{path.name}", json={"name": "  "}).status_code, 400)
+
+            deleted = self.client.delete(f"/api/loras/{path.name}")
+            self.assertEqual(deleted.status_code, 200, deleted.json)
+            self.assertFalse(path.exists())
+            self.assertFalse(path.with_suffix(".meta.json").exists())
+            self.assertEqual(self.client.delete("/api/loras/../outside.safetensors").status_code, 404)
+
 
 if __name__ == "__main__":
     unittest.main()

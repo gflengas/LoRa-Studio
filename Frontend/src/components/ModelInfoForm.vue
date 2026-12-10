@@ -12,6 +12,7 @@ import {
   startTraining,
   fetchTraining,
   cancelTraining,
+  publishTrainingCheckpoint,
   startCaptioning,
   fetchCaptioning,
   cancelCaptioning,
@@ -44,6 +45,9 @@ const canTrain = computed(
 );
 const busy = ref(false);
 const stopping = ref(false);
+const publishingStep = ref<number | null>(null);
+const publishMessage = ref('');
+const publishError = ref('');
 const error = ref('');
 const result = ref<TrainingResult>();
 const jobId = ref('');
@@ -119,7 +123,7 @@ async function poll() {
   clearTimeout(timer);
   const id = jobId.value;
   const currentRevision = ++revision;
-  if (!id || disposed) return;
+  if (!id || disposed || document.hidden) return;
   try {
     const status = await fetchTraining(id);
     if (disposed || revision !== currentRevision) return;
@@ -137,7 +141,7 @@ async function poll() {
       rememberJob('');
     }
   } finally {
-    if (!disposed && revision === currentRevision && active.value)
+    if (!disposed && revision === currentRevision && active.value && !document.hidden)
       timer = setTimeout(poll, 3000);
   }
 }
@@ -195,6 +199,33 @@ async function cancel() {
     if (active.value) timer = setTimeout(poll, 3000);
   }
 }
+async function publishStep(step: number) {
+  if (!jobId.value || publishingStep.value !== null) return;
+  publishingStep.value = step;
+  publishError.value = '';
+  publishMessage.value = '';
+  try {
+    const res = await publishTrainingCheckpoint(jobId.value, step);
+    if (res.job) acceptResult(res.job);
+    publishMessage.value = `Step ${step} published to Inference as ${res.loraId}. Refresh LoRAs in Inference to use it.`;
+  } catch (cause) {
+    publishError.value =
+      cause instanceof Error
+        ? cause.message
+        : `Could not publish step ${step} checkpoint.`;
+  } finally {
+    publishingStep.value = null;
+  }
+}
+function onVisibilityChange() {
+  if (document.hidden) {
+    clearTimeout(timer);
+    clearTimeout(captionTimer);
+    return;
+  }
+  if (active.value && jobId.value) void poll();
+  if (captionActive.value && captionId.value) void pollCaptions();
+}
 function rememberCaption(id: string) {
   try {
     localStorage.setItem('local-captioning-id', id);
@@ -232,7 +263,7 @@ async function pollCaptions() {
   clearTimeout(captionTimer);
   const id = captionId.value;
   const current = ++captionRevision;
-  if (!id || disposed) return;
+  if (!id || disposed || document.hidden) return;
   try {
     const status = await fetchCaptioning(id);
     if (disposed || current !== captionRevision) return;
@@ -250,7 +281,7 @@ async function pollCaptions() {
       rememberCaption('');
     }
   } finally {
-    if (!disposed && current === captionRevision && captionActive.value)
+    if (!disposed && current === captionRevision && captionActive.value && !document.hidden)
       captionTimer = setTimeout(pollCaptions, 1500);
   }
 }
@@ -307,6 +338,7 @@ async function stopCaptions() {
   }
 }
 onMounted(() => {
+  document.addEventListener('visibilitychange', onVisibilityChange);
   void refreshTrainingModels();
   try {
     jobId.value = localStorage.getItem('local-training-id') || '';
@@ -323,6 +355,7 @@ onMounted(() => {
 });
 onUnmounted(() => {
   disposed = true;
+  document.removeEventListener('visibilitychange', onVisibilityChange);
   ++revision;
   clearTimeout(timer);
   ++captionRevision;
@@ -580,7 +613,11 @@ onUnmounted(() => {
       :error="error"
       :active="active"
       :stopping="stopping"
+      :publishing-step="publishingStep"
+      :publish-message="publishMessage"
+      :publish-error="publishError"
       @cancel="cancel"
+      @publish-step="publishStep"
     />
   </form>
   <DatasetFolderPicker ref="folderPicker" @select="datasetPath = $event" />

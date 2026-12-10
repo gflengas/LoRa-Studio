@@ -1,4 +1,4 @@
-from pydantic import BaseModel, Field, ConfigDict, field_validator
+from pydantic import BaseModel, Field, ConfigDict, field_validator, model_validator
 from typing import Literal, Optional
 
 class LocalTrainingSettings(BaseModel):
@@ -60,8 +60,8 @@ class InferenceRequest(BaseModel):
     model_config = ConfigDict(extra="forbid", allow_inf_nan=False)
     modelId: Literal["z-image-turbo", "qwen-image-2.1-turbo"]
     prompt: str = Field(min_length=1, max_length=8000)
-    width: int = Field(default=1024, ge=512, le=1024, strict=True)
-    height: int = Field(default=1024, ge=512, le=1024, strict=True)
+    width: int = Field(default=1024, ge=512, le=1280, strict=True)
+    height: int = Field(default=1024, ge=512, le=1280, strict=True)
     images: int = Field(default=1, ge=1, le=4, strict=True)
     steps: int = Field(default=8, ge=1, le=150, strict=True)
     seed: Optional[int] = Field(default=None, ge=0, le=4294967295, strict=True)
@@ -75,6 +75,12 @@ class InferenceRequest(BaseModel):
             raise ValueError("Image dimensions must be multiples of 64")
         return value
 
+    @model_validator(mode="after")
+    def validate_total_pixels(self):
+        if self.width * self.height > 1_310_720:
+            raise ValueError("Image size exceeds maximum supported area (1.31 MP)")
+        return self
+
     @field_validator("prompt")
     @classmethod
     def validate_prompt(cls, value):
@@ -86,3 +92,16 @@ class InferenceRequest(BaseModel):
 class InferenceResponse(BaseModel):
     status: str
     jobId: str
+
+
+class LoraRenameRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    name: str = Field(min_length=1, max_length=120)
+
+    @field_validator("name")
+    @classmethod
+    def validate_name(cls, value):
+        cleaned = value.strip()
+        if not cleaned:
+            raise ValueError("Enter a LoRA name")
+        return cleaned

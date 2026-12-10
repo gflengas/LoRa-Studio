@@ -54,6 +54,17 @@ export function defaultSettings(
     seed: saved.seed ?? 42,
   };
 }
+export interface TrainingSampleImage {
+  filename: string;
+  url: string;
+  promptIndex: number;
+}
+export interface TrainingSampleSnapshot {
+  step: number;
+  images: TrainingSampleImage[];
+  checkpointAvailable?: boolean;
+  publishedLoraId?: string | null;
+}
 export interface TrainingResult {
   status: 'starting' | 'running' | 'completed' | 'failed' | 'cancelled';
   trainingId: string;
@@ -68,6 +79,7 @@ export interface TrainingResult {
   loraPath?: string;
   logs?: string;
   message?: string;
+  samples?: TrainingSampleSnapshot[];
 }
 export interface TrainingModel {
   id: string;
@@ -105,6 +117,13 @@ export interface LocalLora {
   name: string;
   baseModelId: string;
   triggerWords: string[];
+  createdAt?: string;
+  sizeMb?: number;
+  steps?: number;
+  totalSteps?: number;
+  resolution?: string;
+  trainingId?: string;
+  checkpointStep?: number;
 }
 export interface ModelCatalog {
   models: LocalModel[];

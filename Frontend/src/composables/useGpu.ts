@@ -32,8 +32,15 @@ async function refresh() {
 }
 
 async function poll() {
+  if (!polling || document.hidden) return;
   await refresh();
-  if (polling) timer = setTimeout(poll, 2000);
+  if (polling && !document.hidden) timer = setTimeout(poll, 2000);
+}
+
+function onVisibilityChange() {
+  if (!polling) return;
+  clearTimeout(timer);
+  if (!document.hidden) void poll();
 }
 
 export function useGpu() {
@@ -53,11 +60,13 @@ export function useGpu() {
     startPolling() {
       if (polling) return;
       polling = true;
+      document.addEventListener('visibilitychange', onVisibilityChange);
       void poll();
     },
     stopPolling() {
       polling = false;
       clearTimeout(timer);
+      document.removeEventListener('visibilitychange', onVisibilityChange);
     },
   };
 }
