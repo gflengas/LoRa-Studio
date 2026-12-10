@@ -14,5 +14,6 @@ TRAINING_DIR = PROJECT_ROOT / ".runtime" / "training"
 TRAINING_OUTPUT = PROJECT_ROOT / "outputs" / "training"
 TRAINING_IMAGE = os.getenv("TRAINING_IMAGE", "lora-studio-training:local")
 LLAMACPP_URL = os.getenv("LLAMACPP_URL", "http://127.0.0.1:8080").rstrip("/")
+CAPTION_MODEL = os.getenv("CAPTION_MODEL", "qwen4-35b")
 CAPTIONING_DIR = PROJECT_ROOT / ".runtime" / "captioning"
 GPU_DIR = PROJECT_ROOT / ".runtime" / "gpu"

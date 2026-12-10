@@ -1,3 +1,5 @@
+import base64
+import io
 import json
 from pathlib import Path
 import tempfile
@@ -59,10 +61,12 @@ class CaptioningTests(unittest.TestCase):
         self.image("nested/c.webp")
         (self.dataset / "a.txt").write_text("hand-written caption")
         payloads = []
-        def describe(*args, **kwargs):
+        clients = []
+        def describe(self_client, *args, **kwargs):
+            clients.append(self_client)
             payloads.append(kwargs["json"])
             return reply("A photo of person_xyz, brown eyes.\nCurly hair.")
-        with patch.object(captions, "check_captioning_engine"), patch.object(captions.httpx, "post", side_effect=describe):
+        with patch.object(captions, "check_captioning_engine"), patch.object(captions.httpx.Client, "post", autospec=True, side_effect=describe):
             response = self.client.post("/api/captioning/start", json=self.body)
             self.assertEqual(response.status_code, 202, response.json)
             job = self.wait_job(response.json["captioningId"])
@@ -71,26 +75,51 @@ class CaptioningTests(unittest.TestCase):
         self.assertEqual((self.dataset / "a.txt").read_text(), "hand-written caption")
         self.assertEqual((self.dataset / "nested/b.txt").read_text(), "A photo of person_xyz, brown eyes. Curly hair.\n")
         self.assertEqual(len(payloads), 2)
-        self.assertTrue(payloads[0]["messages"][0]["content"][0]["image_url"]["url"].startswith("data:image/jpeg;base64,"))
-        self.assertTrue(payloads[1]["messages"][0]["content"][0]["image_url"]["url"].startswith("data:image/webp;base64,"))
+        self.assertIs(clients[0], clients[1])
+        self.assertTrue(payloads[0]["messages"][1]["content"][0]["image_url"]["url"].startswith("data:image/jpeg;base64,"))
+        self.assertTrue(payloads[1]["messages"][1]["content"][0]["image_url"]["url"].startswith("data:image/webp;base64,"))
         for payload in payloads:
-            self.assertEqual(payload["model"], "qwen3.6-35b")
+            self.assertEqual(payload["model"], "qwen4-35b")
             self.assertEqual(payload["temperature"], 0.01)
-            self.assertEqual(payload["messages"][0]["content"][1]["text"],
+            self.assertEqual(payload["messages"][0]["role"], "system")
+            self.assertEqual(payload["messages"][0]["content"],
                              description_prompt("person_xyz", "human", self.body["modelInfo"]["characteristics"]))
+            self.assertEqual(payload["messages"][1]["role"], "user")
         snapshot = self.root / "snapshot"
         snapshot.mkdir()
         self.assertEqual(prepare_dataset(str(self.dataset), snapshot), 3)
+
+    def test_large_and_exif_rotated_images_are_prepared_for_fast_captioning(self):
+        large = self.dataset / "large.png"
+        Image.new("RGB", (2400, 1200), "blue").save(large)
+        mime, encoded = captions.encode_image_for_captioning(large)
+        self.assertEqual(mime, "image/jpeg")
+        with Image.open(io.BytesIO(base64.b64decode(encoded))) as decoded:
+            self.assertEqual(decoded.size, (1024, 512))
+        rotated = self.dataset / "rotated.jpg"
+        exif = Image.Exif()
+        exif[274] = 6  # Rotate 90 CW
+        Image.new("RGB", (600, 400), "green").save(rotated, exif=exif)
+        mime, encoded = captions.encode_image_for_captioning(rotated)
+        self.assertEqual(mime, "image/jpeg")
+        with Image.open(io.BytesIO(base64.b64decode(encoded))) as decoded:
+            self.assertEqual(decoded.size, (400, 600))
+        phone50 = self.dataset / "phone50.png"
+        Image.new("L", (6128, 8160), 0).save(phone50)
+        mime, encoded = captions.encode_image_for_captioning(phone50)
+        self.assertEqual(mime, "image/jpeg")
+        with Image.open(io.BytesIO(base64.b64decode(encoded))) as decoded:
+            self.assertEqual(max(decoded.size), 1024)
 
     def test_overwrite_is_explicit_and_incomplete_response_preserves_existing(self):
         self.image("a.png")
         sidecar = self.dataset / "a.txt"
         sidecar.write_text("original")
-        with patch.object(captions, "check_captioning_engine"), patch.object(captions.httpx, "post", return_value=reply(finish="length")):
+        with patch.object(captions, "check_captioning_engine"), patch.object(captions.httpx.Client, "post", return_value=reply(finish="length")):
             response = self.client.post("/api/captioning/start", json={**self.body, "overwrite": True})
             self.assertEqual(self.wait_job(response.json["captioningId"])["status"], "failed")
         self.assertEqual(sidecar.read_text(), "original")
-        with patch.object(captions, "check_captioning_engine"), patch.object(captions.httpx, "post", return_value=reply()):
+        with patch.object(captions, "check_captioning_engine"), patch.object(captions.httpx.Client, "post", return_value=reply()):
             response = self.client.post("/api/captioning/start", json={**self.body, "overwrite": True})
             self.assertEqual(self.wait_job(response.json["captioningId"])["generated"], 1)
         self.assertTrue(sidecar.read_text().startswith("A photo of person_xyz"))
@@ -128,7 +157,7 @@ class CaptioningTests(unittest.TestCase):
             entered.set()
             release.wait(2)
             return reply()
-        with patch.object(captions, "check_captioning_engine"), patch.object(captions.httpx, "post", side_effect=describe) as llm:
+        with patch.object(captions, "check_captioning_engine"), patch.object(captions.httpx.Client, "post", side_effect=describe) as llm:
             response = self.client.post("/api/captioning/start", json=self.body)
             job_id = response.json["captioningId"]
             try:
@@ -143,11 +172,28 @@ class CaptioningTests(unittest.TestCase):
             self.assertFalse(list(self.dataset.glob("*.txt")))
 
     def test_all_original_subject_prompts_include_user_information(self):
-        for kind, expected in (("human", "Body type/build"), ("pet", "Species and breed"), ("item", "Material and texture")):
+        for kind, expected in (("human", "variable scene elements"), ("pet", "Collar, accessories"), ("item", "Placement, surface")):
             prompt = description_prompt("subject_xyz", kind, "known characteristics")
             self.assertIn(expected, prompt)
             self.assertIn("subject_xyz", prompt)
             self.assertIn("known characteristics", prompt)
+
+    def test_subject_formatter_turns_key_value_characteristics_into_natural_prose(self):
+        from src.services.caption_prompts import format_subject_description
+        self.assertEqual(
+            format_subject_description("human", "age: 30, gender: male, eyeColor: brown, bodyType: average, ethnicity: white"),
+            "a 30-year-old white man with brown eyes and an average build",
+        )
+        self.assertEqual(format_subject_description("human", ""), "a person")
+        self.assertEqual(
+            format_subject_description("pet", "species: Dog, color: Golden, distinctiveTrait: Fluffy tail"),
+            "a golden dog with fluffy tail",
+        )
+        self.assertEqual(format_subject_description("item", "purpose: Espresso machine"), "an espresso machine")
+        self.assertEqual(format_subject_description("item", ""), "an object")
+        prompt = description_prompt("flg1", "human", "")
+        self.assertIn('"A photo of flg1, a person"', prompt)
+        self.assertNotIn("flg1, ,", prompt)
 
     def test_interrupted_job_reports_failure_and_keeps_saved_captions(self):
         self.image("a.png")

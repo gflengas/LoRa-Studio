@@ -5,11 +5,23 @@ class LocalTrainingSettings(BaseModel):
     model_config = ConfigDict(extra="forbid", allow_inf_nan=False)
     steps: int = Field(default=1000, ge=1, le=10000, strict=True)
     loraRank: int = Field(default=16, ge=4, le=128, strict=True)
+    loraAlpha: Optional[int] = Field(default=None, ge=1, le=128, strict=True)
     learningRate: float = Field(default=1e-4, gt=0, le=1e-3)
+    lrScheduler: Literal["constant", "cosine", "linear"] = "constant"
     batchSize: int = Field(default=1, ge=1, le=4, strict=True)
+    gradientAccumulation: int = Field(default=1, ge=1, le=8, strict=True)
     resolution: str = "512"
     optimizer: Literal["adamw8bit", "adamw"] = "adamw8bit"
     captionDropoutRate: float = Field(default=0.05, ge=0, le=0.5)
+    useEma: bool = Field(default=False, strict=True)
+    diffOutputPreservation: bool = Field(default=False, strict=True)
+    cacheTextEmbeddings: bool = Field(default=True, strict=True)
+    transformerOffloadPercent: float = Field(default=0.0, ge=0, le=1)
+    lowVram: bool = Field(default=True, strict=True)
+    gradientCheckpointing: bool = Field(default=True, strict=True)
+    compileModel: bool = Field(default=True, strict=True)
+    skipFirstSample: bool = Field(default=True, strict=True)
+    sampleEvery: Optional[int] = Field(default=None, ge=0, le=10000, strict=True)
     saveEvery: int = Field(default=250, ge=1, le=1000, strict=True)
     seed: int = Field(default=42, ge=0, le=4294967295, strict=True)
 

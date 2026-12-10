@@ -1,12 +1,12 @@
 services:
   captioner:
-    image: ghcr.io/ggml-org/llama.cpp:server-cuda13@sha256:1ef57822219e38611ef487348a1207873855e73b9ff53c1bfe85627764ce3a0d
+    image: ghcr.io/ggml-org/llama.cpp:server-cuda13@sha256:a4615694e0aa8616eb1c097f34da69881ef54ec8861075b446cfcbbca403dc0d
     restart: "no"
     ports:
       - "127.0.0.1:8080:8080"
     user: "${LOCAL_UID:-1000}:${LOCAL_GID:-1000}"
     volumes:
-      - ./models/captioning/qwen3.6-35b:/models:ro
+      - ./models/captioning/qwen4-35b:/models:ro
       - ./captioning/models.ini:/config/models.ini:ro
     deploy:
       resources:
@@ -36,6 +36,10 @@ services:
       - "on"
       - --fit-target
       - "${CAPTION_VRAM_MARGIN:-2048}"
+      - --load-mode
+      - mmap
+      - --lazy-mode
+      - "on"
       - --threads
       - "${CAPTION_THREADS:-8}"
       - --batch-size

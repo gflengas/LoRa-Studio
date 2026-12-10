@@ -90,8 +90,8 @@ class EngineCleanupTests(unittest.TestCase):
         return httpx.Response(200, json=data)
 
     def test_unloads_both_models_and_allows_small_cuda_allocator_pool(self):
-        unloaded = {"data": [{"id": "qwen3.6-35b", "status": {"value": "unloaded"}}]}
-        loaded = {"data": [{"id": "qwen3.6-35b", "status": {"value": "loaded"}}]}
+        unloaded = {"data": [{"id": "qwen4-35b", "status": {"value": "unloaded"}}]}
+        loaded = {"data": [{"id": "qwen4-35b", "status": {"value": "loaded"}}]}
         replies = [self.response({"queue_running": [], "queue_pending": []}),
                    httpx.Response(200), self.response({"devices": [{"torch_vram_total": 64 * 1024**2}]}),
                    self.response(loaded), self.response({"success": True}), self.response(unloaded)]
@@ -101,7 +101,7 @@ class EngineCleanupTests(unittest.TestCase):
         self.assertTrue(calls[1].args[1].endswith("/free"))
         self.assertEqual(calls[1].kwargs["json"], {"unload_models": True, "free_memory": True})
         self.assertTrue(calls[4].args[1].endswith("/models/unload"))
-        self.assertEqual(calls[4].kwargs["json"], {"model": "qwen3.6-35b"})
+        self.assertEqual(calls[4].kwargs["json"], {"model": "qwen4-35b"})
 
     def test_external_comfy_work_is_never_interrupted(self):
         with patch.object(gpu, "engine_request", return_value=self.response({"queue_running": [[1, "job"]]})) as engine:

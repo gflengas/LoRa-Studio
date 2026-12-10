@@ -469,8 +469,8 @@ onUnmounted(() => {
               {{ captionActive ? 'Generating Captions…' : 'Generate Captions' }}
             </button>
             <p class="muted">
-              Uses Qwen3.6 locally, one image at a time. Saves descriptions
-              beside the images as .txt files. Existing captions are kept unless
+              Uses Qwen4 locally, one image at a time. Saves descriptions beside
+              the images as .txt files. Existing captions are kept unless
               replacement is selected.
             </p>
           </div>

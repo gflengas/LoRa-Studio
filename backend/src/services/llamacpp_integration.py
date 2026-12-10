@@ -1,5 +1,6 @@
 import base64
 import fcntl
+import io
 import json
 import logging
 import os
@@ -9,10 +10,12 @@ from threading import Thread
 from uuid import uuid4
 
 import httpx
-from PIL import Image, UnidentifiedImageError
-from src.config import CAPTIONING_DIR, LLAMACPP_URL, PROJECT_ROOT
+from PIL import Image, ImageOps, UnidentifiedImageError
+from src.config import CAPTION_MODEL, CAPTIONING_DIR, LLAMACPP_URL, PROJECT_ROOT
 from src.services.caption_prompts import description_prompt
 from src.services.gpu_resources import reserve_gpu, finish_gpu, mark_gpu_running
+
+CAPTION_MAX_IMAGE_EDGE = 1024
 
 
 class CaptioningUnavailable(RuntimeError):
@@ -68,23 +71,44 @@ def dataset_images(dataset_path):
     return source, images
 
 
-def generate_description(image_path, token, subject_type, infos):
+def encode_image_for_captioning(image_path):
+    """Validate, EXIF-orient, and downscale large photos before sending to llama.cpp."""
     try:
         with Image.open(image_path) as image:
-            if min(image.size) < 256 or image.width * image.height > 40_000_000:
-                raise ValueError("Images must be at least 256px per side and at most 40 megapixels.")
+            if min(image.size) < 256 or image.width * image.height > 55_000_000:
+                raise ValueError("Images must be at least 256px per side and at most 55 megapixels.")
             mime = Image.MIME[image.format]
             image.verify()
+        with Image.open(image_path) as image:
+            orientation = image.getexif().get(274, 1)
+            if orientation == 1 and max(image.size) <= CAPTION_MAX_IMAGE_EDGE:
+                return mime, base64.b64encode(image_path.read_bytes()).decode("ascii")
+            prepared = ImageOps.exif_transpose(image)
+            if max(prepared.size) > CAPTION_MAX_IMAGE_EDGE:
+                prepared.thumbnail((CAPTION_MAX_IMAGE_EDGE, CAPTION_MAX_IMAGE_EDGE), Image.Resampling.LANCZOS)
+            if prepared.mode != "RGB":
+                prepared = prepared.convert("RGB")
+            buffer = io.BytesIO()
+            prepared.save(buffer, format="JPEG", quality=90, optimize=True)
+            return "image/jpeg", base64.b64encode(buffer.getvalue()).decode("ascii")
     except (UnidentifiedImageError, Image.DecompressionBombError, KeyError) as exc:
         raise ValueError(f"Invalid image: {image_path.name}") from exc
-    encoded = base64.b64encode(image_path.read_bytes()).decode("ascii")
-    response = httpx.post(f"{LLAMACPP_URL}/v1/chat/completions", timeout=300, json={
-        "model": "qwen3.6-35b",
-        "messages": [{"role": "user", "content": [
-            {"type": "image_url", "image_url": {"url": f"data:{mime};base64,{encoded}", "detail": "high"}},
-            {"type": "text", "text": description_prompt(token, subject_type, infos)},
-        ]}],
-        "temperature": 0.01, "max_tokens": 768,
+
+
+def generate_description(image_path, token, subject_type, infos, client=None):
+    mime, encoded = encode_image_for_captioning(image_path)
+    post = client.post if client is not None else httpx.post
+    response = post(f"{LLAMACPP_URL}/v1/chat/completions", timeout=300, json={
+        "model": CAPTION_MODEL,
+        # Keep the static instruction prompt in the system prefix so llama.cpp reuses its KV cache.
+        "messages": [
+            {"role": "system", "content": description_prompt(token, subject_type, infos)},
+            {"role": "user", "content": [
+                {"type": "image_url", "image_url": {"url": f"data:{mime};base64,{encoded}", "detail": "high"}},
+                {"type": "text", "text": "Describe this image."},
+            ]},
+        ],
+        "temperature": 0.01, "max_tokens": 512,
         "chat_template_kwargs": {"enable_thinking": False},
     })
     response.raise_for_status()
@@ -131,29 +155,30 @@ def run_captioning(job, images, lock, gpu):
     try:
         job["status"] = "running"
         write_job(job)
-        for path in images:
-            if cancelled.exists():
-                job["status"] = "cancelled"
-                break
-            job["currentFile"] = str(path.relative_to(job["datasetPath"]))
-            write_job(job)
-            sidecar = path.with_suffix(".txt")
-            if sidecar.is_symlink():
-                raise ValueError("Caption files must not be symbolic links.")
-            if sidecar.exists() and not job["overwrite"]:
-                job["skipped"] += 1
-            else:
-                info = job["modelInfo"]
-                caption = generate_description(path, info["name"], info["type"], info["characteristics"])
+        with httpx.Client(timeout=300) as client:
+            for path in images:
                 if cancelled.exists():
                     job["status"] = "cancelled"
                     break
-                saved = save_caption(sidecar, caption, job["overwrite"])
-                job["generated" if saved else "skipped"] += 1
-            job["processed"] += 1
-            write_job(job)
-        else:
-            job["status"] = "completed"
+                job["currentFile"] = str(path.relative_to(job["datasetPath"]))
+                write_job(job)
+                sidecar = path.with_suffix(".txt")
+                if sidecar.is_symlink():
+                    raise ValueError("Caption files must not be symbolic links.")
+                if sidecar.exists() and not job["overwrite"]:
+                    job["skipped"] += 1
+                else:
+                    info = job["modelInfo"]
+                    caption = generate_description(path, info["name"], info["type"], info["characteristics"], client=client)
+                    if cancelled.exists():
+                        job["status"] = "cancelled"
+                        break
+                    saved = save_caption(sidecar, caption, job["overwrite"])
+                    job["generated" if saved else "skipped"] += 1
+                job["processed"] += 1
+                write_job(job)
+            else:
+                job["status"] = "completed"
     except httpx.RequestError:
         job.update(status="failed", message="llama.cpp disconnected or timed out. Captions already saved are kept; start the container and retry.")
     except httpx.HTTPStatusError:

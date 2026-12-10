@@ -1,4 +1,4 @@
-"""Download and verify Qwen3.6-35B-A3B GGUF and its matching vision weights."""
+"""Download and verify Qwen4-35B-A3B GGUF, its BF16 n-gram table, and vision weights."""
 import hashlib
 import json
 import subprocess
@@ -6,7 +6,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 MANIFEST = Path(__file__).with_name("model.json")
-DESTINATION = ROOT / "models" / "captioning" / "qwen3.6-35b"
+DESTINATION = ROOT / "models" / "captioning" / "qwen4-35b"
 
 
 def download_model(model, item):
@@ -37,8 +37,9 @@ def download_model(model, item):
 
 def main():
     model = json.loads(MANIFEST.read_text())
+    label = model.get("name", "Qwen4-35B-A3B")
     size = sum(item["size"] for item in model["files"]) / 1e9
-    print(f"Qwen3.6-35B-A3B: {size:.2f} GB. Interrupted downloads can be resumed.", flush=True)
+    print(f"{label}: {size:.2f} GB. Interrupted downloads can be resumed.", flush=True)
     for item in model["files"]:
         download_model(model, item)
 

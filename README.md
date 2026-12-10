@@ -54,12 +54,15 @@ Vite forwards `/api` requests to `http://127.0.0.1:5000`. To change that target,
 set `API_PROXY_TARGET` in `Frontend/.env.local`. Use `VITE_API_URL` only when
 calling a separate API origin. Restart Vite after changing environment variables.
 
-## Local captioning server (Qwen3.6)
+## Local captioning server (Qwen4)
 
-Qwen3.6-35B-A3B runs in an on-demand llama.cpp CUDA container, using the
-Unsloth UD-Q4_K_M GGUF and matching F16 vision encoder (23.03 GB total).
-The Docker image is pinned by digest. The training page's **Generate Captions**
-button sends images to this server one at a time using the subject description prompts and optional characteristics.
+Qwen4-35B-A3B runs in an on-demand llama.cpp CUDA 13 container, using
+ISTA-DASLab's non-uniform GSQ-RCO `IQ3_XXS` GGUF, the full BF16 n-gram table
+(memory-mapped from SSD via `--ple`, `--load-mode mmap`, `--lazy-mode on`), and
+matching BF16 vision projector (57.40 GB total on disk). The Docker image is
+pinned by digest. The training page's **Generate Captions** button sends images
+to this server one at a time using the identity-preserving subject description
+prompts and optional characteristics.
 
 From the repository root, with Docker and NVIDIA Container Toolkit configured
 as described below:
@@ -71,25 +74,28 @@ docker compose -f compose.captioning.yml logs -f captioner
 ```
 
 The downloader needs Python 3 and curl. It saves weights to
-`models/captioning/qwen3.6-35b/`, verifies the pinned revision, sizes and SHA-256
+`models/captioning/qwen4-35b/`, verifies the pinned revision, sizes and SHA-256
 checksums from `captioning/model.json`, and resumes interrupted `.part` downloads.
 Run only one downloader at a time. Weights are ignored by Git and mounted
 read-only in the container.
 
 Open <http://127.0.0.1:8080> for chat and image attachments. The server loads
-Qwen3.6 on the first request; `/health` confirms server readiness. The OpenAI-compatible endpoint
-is `/v1/chat/completions`, with model name `qwen3.6-35b`. The port is accessible
+Qwen4 on the first request; `/health` confirms server readiness. The OpenAI-compatible endpoint
+is `/v1/chat/completions`, with model name `qwen4-35b` (override via `CAPTION_MODEL`). The port is accessible
 only on this PC. Images are sent in requests rather than giving the server
 access to dataset folders. Use **Generate Captions** on the training page to save
 one description beside each image. Captioning uses non-thinking mode.
-The 16 GB GPU cannot hold all weights: llama.cpp automatically fits GPU layers
-and CPU offloading to available memory. Defaults are one request slot, 4096
-context tokens, eight CPU threads and a 2048 MiB GPU memory margin.
-`CAPTION_CONTEXT`, `CAPTION_THREADS` and `CAPTION_VRAM_MARGIN` override these
-values when recreating the container. LoRA Studio unloads the model after each
-captioning job. Direct chat requests also release model memory after 30 idle
-seconds. Loading the model again adds latency to the next request. The server
-can stay running alongside ComfyUI. To stop or restart it manually:
+The BF16 token embedding stays in system RAM and the 40.96 GB BF16 n-gram table
+stays memory-mapped on SSD (0 VRAM); llama.cpp automatically fits the remaining
+weights (~13.9 GiB GPU weights + projector) into available VRAM with
+`--n-gpu-layers auto --fit on` and spills only the few overflow layers to RAM.
+Defaults are one request slot, 4096 context tokens, eight CPU threads and a
+2048 MiB GPU memory margin. `CAPTION_CONTEXT`, `CAPTION_THREADS` and
+`CAPTION_VRAM_MARGIN` override these values when recreating the container. LoRA
+Studio unloads the model after each captioning job. Direct chat requests also
+release model memory after 30 idle seconds. Loading the model again adds
+latency to the next request. The server can stay running alongside ComfyUI. To
+stop or restart it manually:
 
 ```bash
 docker compose -f compose.captioning.yml stop captioner
@@ -368,11 +374,23 @@ Send `POST /api/training/start` with the absolute dataset directory:
   "settings": {
     "steps": 1000,
     "loraRank": 16,
+    "loraAlpha": null,
     "learningRate": 0.0001,
+    "lrScheduler": "constant",
     "batchSize": 1,
+    "gradientAccumulation": 1,
     "resolution": "512",
     "optimizer": "adamw8bit",
     "captionDropoutRate": 0.05,
+    "useEma": false,
+    "diffOutputPreservation": false,
+    "cacheTextEmbeddings": true,
+    "transformerOffloadPercent": 0.0,
+    "lowVram": true,
+    "gradientCheckpointing": true,
+    "compileModel": true,
+    "skipFirstSample": true,
+    "sampleEvery": null,
     "saveEvery": 250,
     "seed": 42
   }
@@ -394,9 +412,34 @@ accepts `512`, `768`, `1024` or a comma-separated combination. Start at 512 on a
 
 The pinned AI Toolkit revision uses its v2 Z-Image Turbo training adapter, a
 BF16 transformer before the adapter merge, then float8 quantization, gradient
-checkpointing and layer offloading (30% of transformer layers, 100% of text
-encoder layers) to leave GPU memory for the desktop. Sampling uses the toolkit's
-9-step, guidance-1 Turbo preset.
+checkpointing, `low_vram` loading, a `constant` learning-rate schedule
+(`lrScheduler`, with optional `cosine` / `linear` and optional LoRA EMA via
+`useEma`), and block-level `torch.compile` (`compileModel: true`). By default it caches full caption
+embeddings, caption-dropout embeddings and preview prompts, unloads the text
+encoder before the training loop, and keeps all transformer layers on the GPU
+(`transformerOffloadPercent: 0.0`, with layer offloading disabled completely).
+Optional Differential Output Preservation (`diffOutputPreservation: true`)
+preserves base-model realism by comparing trigger-word outputs against the
+generic subject class (automatically disabling cached text embeddings and
+keeping text-encoder offloading active). Dataset images are hardlinked into the
+job snapshot when on the same filesystem, and VAE latents are cached in a
+content-addressed directory under `.runtime/training/cache/latents/` so repeated
+experiments on the same dataset skip re-encoding. TorchInductor and Triton
+compilation caches persist under `.runtime/training/cache/`, so the one-time
+compile cost is reused on future runs. Sampling skips step 0 (`skipFirstSample:
+true`) and renders three diverse natural-language preview prompts using the
+toolkit's 9-step, guidance-1 Turbo preset at the largest selected training
+resolution (`sampleEvery: 0` disables preview sampling).
+
+These quality and speed/VRAM options are available in the Training UI under
+**Advanced Options** as well as the API (`loraAlpha`, `lrScheduler`,
+`gradientAccumulation`, `useEma`, `diffOutputPreservation`, `compileModel`,
+`cacheTextEmbeddings`, `transformerOffloadPercent`, `lowVram`,
+`gradientCheckpointing`, `skipFirstSample`, `sampleEvery`). If VRAM runs tight
+at higher resolutions or larger batch sizes, raise `transformerOffloadPercent`
+(e.g. `0.1` or `0.3`, which automatically re-enables layer offloading); keep
+`gradientCheckpointing` enabled on 16 GB GPUs. Settings are saved separately for
+each job; existing training containers keep their generated configuration.
 The first job downloads the BF16 transformer (about 12.3 GB), adapter, text
 encoder, VAE and tokenizer/config files as needed. These can add roughly 21 GB;
 the existing INT8 inference checkpoint is not used as the training source.

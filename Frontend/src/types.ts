@@ -7,11 +7,23 @@ export interface ModelInfo {
 export interface TrainingSettings {
   steps: number;
   loraRank: number;
+  loraAlpha: number | null;
   learningRate: number;
+  lrScheduler: 'cosine' | 'constant' | 'linear';
   batchSize: number;
+  gradientAccumulation: number;
   resolution: string;
   captionDropoutRate: number;
   optimizer: 'adamw8bit' | 'adamw';
+  useEma: boolean;
+  diffOutputPreservation: boolean;
+  cacheTextEmbeddings: boolean;
+  transformerOffloadPercent: number;
+  lowVram: boolean;
+  gradientCheckpointing: boolean;
+  compileModel: boolean;
+  skipFirstSample: boolean;
+  sampleEvery: number | null;
   saveEvery: number;
   seed: number;
 }
@@ -21,11 +33,23 @@ export function defaultSettings(
   return {
     steps: saved.steps ?? 1000,
     loraRank: saved.loraRank ?? 16,
+    loraAlpha: saved.loraAlpha ?? null,
     learningRate: saved.learningRate ?? 0.0001,
+    lrScheduler: saved.lrScheduler ?? 'constant',
     batchSize: saved.batchSize ?? 1,
+    gradientAccumulation: saved.gradientAccumulation ?? 1,
     resolution: saved.resolution ?? '512',
     captionDropoutRate: saved.captionDropoutRate ?? 0.05,
     optimizer: saved.optimizer ?? 'adamw8bit',
+    useEma: saved.useEma ?? false,
+    diffOutputPreservation: saved.diffOutputPreservation ?? false,
+    cacheTextEmbeddings: saved.cacheTextEmbeddings ?? true,
+    transformerOffloadPercent: saved.transformerOffloadPercent ?? 0,
+    lowVram: saved.lowVram ?? true,
+    gradientCheckpointing: saved.gradientCheckpointing ?? true,
+    compileModel: saved.compileModel ?? true,
+    skipFirstSample: saved.skipFirstSample ?? true,
+    sampleEvery: saved.sampleEvery ?? null,
     saveEvery: saved.saveEvery ?? 250,
     seed: saved.seed ?? 42,
   };

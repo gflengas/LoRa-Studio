@@ -12,6 +12,7 @@ from uuid import uuid4
 from src.config import (
     PROJECT_ROOT, MODELS_DIR, TRAINING_DIR, TRAINING_OUTPUT, TRAINING_IMAGE,
 )
+from src.services.caption_prompts import format_subject_description
 from src.services.gpu_resources import gpu_operation, watch_gpu
 
 
@@ -67,6 +68,29 @@ def read_job(job_id):
     return json.loads((TRAINING_DIR / job_id / "job.json").read_text())
 
 
+def link_or_copy_image(source, target):
+    """Hardlink dataset images when possible to avoid duplicating bytes; preserve mtime on copy."""
+    try:
+        os.link(source, target)
+    except OSError:
+        shutil.copy2(source, target)
+
+
+def dataset_latent_cache_key(model_id, dataset_folder):
+    """Fingerprint image bytes and ordering so identical datasets safely reuse VAE latents."""
+    digest = hashlib.sha256(model_id.encode("utf-8"))
+    for path in sorted(dataset_folder.iterdir()):
+        if not path.is_file() or path.suffix.lower() not in {".jpg", ".jpeg", ".png", ".webp"}:
+            continue
+        digest.update(path.name.encode("utf-8"))
+        digest.update(b"\0")
+        with path.open("rb") as stream:
+            for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+                digest.update(chunk)
+        digest.update(b"\0")
+    return digest.hexdigest()[:24]
+
+
 def prepare_dataset(dataset_path, output_folder):
     """Snapshot local images and paired captions so training never changes the originals."""
     from PIL import Image, UnidentifiedImageError
@@ -77,7 +101,7 @@ def prepare_dataset(dataset_path, output_folder):
     source = source.resolve()
     if source == Path(source.anchor) or output_folder.resolve().is_relative_to(source):
         raise ValueError("Choose the specific image dataset folder, not the filesystem or project root.")
-    count, entries, total_bytes = 0, 0, 0
+    count, entries, total_bytes, captions = 0, 0, 0, set()
     try:
         for directory, folders, filenames in os.walk(source, followlinks=False):
             folders[:] = sorted(name for name in folders if not name.startswith(".") and not (Path(directory) / name).is_symlink())
@@ -93,6 +117,9 @@ def prepare_dataset(dataset_path, output_folder):
                     raise ValueError("Dataset images and captions must be regular files, not symbolic links.")
                 if not caption_path.is_file():
                     raise ValueError(f"Missing caption for {name}. Generate captions from the training page or add a matching .txt file.")
+                if caption_path in captions:
+                    raise ValueError(f"Multiple images share the caption {caption_path.name}. Give them different filenames.")
+                captions.add(caption_path)
                 size = image_path.stat().st_size
                 total_bytes += size
                 if count >= 500 or total_bytes > 2 * 1024**3:
@@ -102,12 +129,12 @@ def prepare_dataset(dataset_path, output_folder):
                 caption = caption_path.read_text(encoding="utf-8-sig").strip()
                 if not caption:
                     raise ValueError(f"Caption for {name} is empty.")
-                target = output_folder / f"image_{count:04d}{image_path.suffix.lower()}"
-                shutil.copyfile(image_path, target)
-                with Image.open(target) as image:
-                    if image.width * image.height > 40_000_000 or min(image.size) < 256:
-                        raise ValueError("Images must be at least 256px per side and at most 40 megapixels.")
+                with Image.open(image_path) as image:
+                    if image.width * image.height > 55_000_000 or min(image.size) < 256:
+                        raise ValueError("Images must be at least 256px per side and at most 55 megapixels.")
                     image.verify()
+                target = output_folder / f"image_{count:04d}{image_path.suffix.lower()}"
+                link_or_copy_image(image_path, target)
                 target.with_suffix(".txt").write_text(caption, encoding="utf-8")
                 count += 1
         if not count:
@@ -117,44 +144,95 @@ def prepare_dataset(dataset_path, output_folder):
         raise ValueError("Dataset contains an invalid image or UTF-8 caption.") from exc
 
 
+def build_sample_prompts(model_info):
+    """Build diverse natural-language preview prompts to spot likeness vs. overfitting."""
+    anchor = f"{model_info.name}, {format_subject_description(model_info.type, model_info.characteristics)}"
+    if model_info.type == "human":
+        return [
+            f"A close-up portrait photograph of {anchor}, looking at the camera, soft natural daylight, neutral studio background",
+            f"A medium candid photograph of {anchor}, wearing a dark tailored jacket, smiling slightly, standing on a sunlit city street, shallow depth of field",
+            f"A cinematic photograph of {anchor}, wearing a casual sweater, seated in a warm dimly lit cafe, dramatic side lighting",
+        ]
+    if model_info.type == "pet":
+        return [
+            f"A close-up photograph of {anchor}, looking at the camera, soft natural daylight, neutral background",
+            f"A full-body photograph of {anchor}, sitting on green grass in a sunny park, shallow depth of field",
+            f"A candid indoor photograph of {anchor}, resting on a cozy living room rug, warm window light",
+        ]
+    return [
+        f"A clean studio product photograph of {anchor}, centered on a matte light gray surface, soft diffused lighting",
+        f"A lifestyle photograph of {anchor}, placed on a rustic wooden table next to a window, warm afternoon sunlight",
+        f"A dramatic close-up photograph of {anchor}, angled three-quarter view, moody directional lighting, dark textured background",
+    ]
+
+
 def build_training_config(req, job_id):
     """Translate the existing camelCase training settings into Ostris's job format."""
     settings = req.settings
-    interval = min(settings.saveEvery, settings.steps)
+    save_interval = min(settings.saveEvery, settings.steps)
+    disable_sampling = settings.sampleEvery == 0
+    sample_interval = save_interval if settings.sampleEvery is None else min(settings.sampleEvery, settings.steps)
+    resolutions = [int(size) for size in settings.resolution.split(",")]
+    # Differential Output Preservation requires runtime text encoding and cannot be combined with cached embeddings.
+    cache_text_embeddings = settings.cacheTextEmbeddings and not settings.diffOutputPreservation
+    # Disable CPU<->GPU layer offloading hooks completely when no layers are offloaded.
+    layer_offloading = settings.transformerOffloadPercent > 0 or not cache_text_embeddings
+    lora_alpha = settings.loraAlpha if settings.loraAlpha is not None else settings.loraRank
+    dop_class = {"human": "person", "pet": "pet", "item": "object"}[req.modelInfo.type]
+    train_config = {
+        "batch_size": settings.batchSize,
+        "gradient_accumulation": settings.gradientAccumulation,
+        "steps": settings.steps,
+        "gradient_checkpointing": settings.gradientCheckpointing,
+        "train_unet": True, "train_text_encoder": False,
+        # Cache full captions and sample prompts before the toolkit unloads the encoder.
+        "cache_text_embeddings": cache_text_embeddings,
+        "skip_first_sample": settings.skipFirstSample,
+        "disable_sampling": disable_sampling,
+        "noise_scheduler": "flowmatch", "timestep_type": "weighted",
+        "optimizer": settings.optimizer, "lr": settings.learningRate,
+        "lr_scheduler": settings.lrScheduler,
+        "ema_config": {"use_ema": True, "ema_decay": 0.99} if settings.useEma else {"use_ema": False},
+        "diff_output_preservation": settings.diffOutputPreservation,
+        "dtype": "bf16",
+    }
+    if settings.lrScheduler == "linear":
+        train_config["lr_scheduler_params"] = {"start_factor": 1.0, "end_factor": 0.0}
+    if settings.diffOutputPreservation:
+        train_config["diff_output_preservation_multiplier"] = 1.0
+        train_config["diff_output_preservation_class"] = dop_class
     return {"job": "extension", "config": {
         "name": req.modelInfo.name,
         "process": [{
             "type": "sd_trainer", "training_folder": f"/output/{job_id}",
             "device": "cuda:0", "trigger_word": req.modelInfo.name, "training_seed": settings.seed,
-            "network": {"type": "lora", "linear": settings.loraRank, "linear_alpha": settings.loraRank},
-            "save": {"dtype": "bf16", "save_every": interval, "max_step_saves_to_keep": 4},
+            "network": {"type": "lora", "linear": settings.loraRank, "linear_alpha": lora_alpha},
+            "save": {"dtype": "bf16", "save_every": save_interval, "max_step_saves_to_keep": 4},
             "datasets": [{
                 "folder_path": "/job/dataset", "caption_ext": "txt",
                 "caption_dropout_rate": settings.captionDropoutRate,
                 "cache_latents_to_disk": True,
-                "resolution": [int(size) for size in settings.resolution.split(",")],
+                "resolution": resolutions,
             }],
-            "train": {
-                "batch_size": settings.batchSize, "steps": settings.steps,
-                "gradient_checkpointing": True, "train_unet": True, "train_text_encoder": False,
-                "noise_scheduler": "flowmatch", "timestep_type": "weighted",
-                "optimizer": settings.optimizer, "lr": settings.learningRate, "dtype": "bf16",
-            },
+            "train": train_config,
             "model": {
                 # Force full precision for the adapter merge before runtime quantization.
                 "name_or_path": "Comfy-Org/z_image_turbo/split_files/diffusion_models/z_image_turbo_bf16.safetensors",
                 "extras_name_or_path": "Tongyi-MAI/Z-Image-Turbo",
                 "arch": "zimage", "quantize": True, "qtype": "qfloat8",
-                "quantize_te": True, "qtype_te": "qfloat8", "low_vram": True,
-                "layer_offloading": True,
-                "layer_offloading_transformer_percent": 0.3,
-                "layer_offloading_text_encoder_percent": 1.0,
+                "quantize_te": True, "qtype_te": "qfloat8", "low_vram": settings.lowVram,
+                "layer_offloading": layer_offloading,
+                "layer_offloading_transformer_percent": settings.transformerOffloadPercent,
+                "layer_offloading_text_encoder_percent": 1.0 if layer_offloading else 0.0,
+                "compile": settings.compileModel,
+                "block_compile": settings.compileModel,
                 "assistant_lora_path": "ostris/zimage_turbo_training_adapter/zimage_turbo_training_adapter_v2.safetensors",
             },
             "sample": {
-                "sampler": "flowmatch", "sample_every": interval, "width": 512, "height": 512,
+                "sampler": "flowmatch", "sample_every": max(1, sample_interval),
+                "width": max(resolutions), "height": max(resolutions),
                 "seed": settings.seed, "walk_seed": False, "guidance_scale": 1, "sample_steps": 9,
-                "prompts": [f"A photograph of {req.modelInfo.name}, soft daylight, neutral background"],
+                "prompts": build_sample_prompts(req.modelInfo),
             },
         }],
     }}
@@ -178,12 +256,14 @@ def train_LoRa_locally(req):
         dataset.mkdir(parents=True)
         try:
             image_count = prepare_dataset(req.datasetPath, dataset)
+            latent_cache_key = dataset_latent_cache_key(req.modelId, dataset)
             config = build_training_config(req, job_id)
             (folder / "config.json").write_text(json.dumps(config, indent=2))
         except Exception:
             shutil.rmtree(folder)
             raise
-        for path in (TRAINING_DIR / "cache", TRAINING_OUTPUT, MODELS_DIR):
+        latent_cache = TRAINING_DIR / "cache" / "latents" / latent_cache_key
+        for path in (TRAINING_DIR / "cache", latent_cache, dataset / "_latent_cache", TRAINING_OUTPUT, MODELS_DIR):
             path.mkdir(parents=True, exist_ok=True)
         container = f"lora-training-{job_id}"
         job = {
@@ -203,8 +283,11 @@ def train_LoRa_locally(req):
                 "--restart", "no", "--user", f"{os.getuid()}:{os.getgid()}",
                 "--env", f"SEED={req.settings.seed}",
                 "--env", "PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True",
+                "--env", "TORCHINDUCTOR_CACHE_DIR=/cache/inductor",
+                "--env", "TRITON_CACHE_DIR=/cache/triton",
                 "--shm-size", "2g", "--log-opt", "max-size=10m", "--log-opt", "max-file=2",
                 "--mount", f"type=bind,src={folder},dst=/job",
+                "--mount", f"type=bind,src={latent_cache},dst=/job/dataset/_latent_cache",
                 "--mount", f"type=bind,src={TRAINING_DIR / 'cache'},dst=/cache",
                 "--mount", f"type=bind,src={TRAINING_OUTPUT},dst=/output",
                 "--mount", f"type=bind,src={MODELS_DIR.resolve()},dst=/models",
@@ -268,9 +351,13 @@ def cancel_training(job_id):
         job = read_job(job_id)
         if job["status"] in {"completed", "cancelled"} or job.get("finished"):
             return {key: value for key, value in job.items() if key != "container"}
-        stopped = call_docker("stop", "--time", "15", job["container"], timeout=25)
-        if stopped.returncode:
-            raise TrainingUnavailable("Could not stop the training container. Check Docker and retry.")
-        job.update(status="cancelled", finished=True)
-        write_job(job)
+        container = job["container"]
+    stopped = call_docker("stop", "--time", "15", container, timeout=25)
+    if stopped.returncode:
+        raise TrainingUnavailable("Could not stop the training container. Check Docker and retry.")
+    with training_lock():
+        job = read_job(job_id)
+        if not (job["status"] in {"completed", "cancelled"} or job.get("finished")):
+            job.update(status="cancelled", finished=True)
+            write_job(job)
         return {key: value for key, value in job.items() if key != "container"}

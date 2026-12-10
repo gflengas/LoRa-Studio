@@ -78,6 +78,24 @@ class TrainingTests(unittest.TestCase):
         with patch.object(training, "call_docker") as docker:
             for changes in ({"settings": {"steps": -1}}, {"settings": {"resolution": "513"}},
                             {"settings": {"learningRate": float("nan")}},
+                            {"settings": {"cacheTextEmbeddings": "true"}},
+                            {"settings": {"transformerOffloadPercent": -0.1}},
+                            {"settings": {"transformerOffloadPercent": 1.1}},
+                            {"settings": {"transformerOffloadPercent": float("nan")}},
+                            {"settings": {"transformerOffloadPercent": float("inf")}},
+                            {"settings": {"lowVram": "false"}},
+                            {"settings": {"gradientCheckpointing": "false"}},
+                            {"settings": {"compileModel": "true"}},
+                            {"settings": {"skipFirstSample": "true"}},
+                            {"settings": {"sampleEvery": -1}},
+                            {"settings": {"sampleEvery": "250"}},
+                            {"settings": {"loraAlpha": 0}},
+                            {"settings": {"loraAlpha": 129}},
+                            {"settings": {"gradientAccumulation": 0}},
+                            {"settings": {"gradientAccumulation": 9}},
+                            {"settings": {"lrScheduler": "invalid"}},
+                            {"settings": {"useEma": "true"}},
+                            {"settings": {"diffOutputPreservation": "false"}},
                             {"settings": {"autoCaptioning": True}}, {"settings": {"autoCaptioning": False}},
                             {"modelInfo": {"name": "../../escape"}}, {"modelId": "qwen"}, {"engine": "unknown"}):
                 response = self.client.post("/api/training/start", json={**self.body, **changes})
@@ -97,6 +115,12 @@ class TrainingTests(unittest.TestCase):
         with patch.object(training, "call_docker", return_value=result()):
             response = self.client.post("/api/training/start", json=self.body)
             self.assertEqual(response.status_code, 400)
+            (self.dataset / "photo.txt").unlink()
+            (self.dataset / "photo.txt").write_text("person_xyz")
+            Image.new("RGB", (512, 512), "blue").save(self.dataset / "photo.jpg")
+            response = self.client.post("/api/training/start", json=self.body)
+            self.assertEqual(response.status_code, 400)
+            self.assertIn("Multiple images", response.json["message"])
             for path in ("relative/dataset", "/", str(self.root / "missing")):
                 response = self.client.post("/api/training/start", json={**self.body, "datasetPath": path})
                 self.assertEqual(response.status_code, 400)
@@ -105,17 +129,151 @@ class TrainingTests(unittest.TestCase):
         job, docker = self.start()
         folder = training.TRAINING_DIR / job["trainingId"]
         self.assertEqual((folder / "dataset/image_0000.txt").read_text(), "person_xyz wearing a red shirt")
+        self.assertEqual((folder / "dataset/image_0000.png").stat().st_ino, (self.dataset / "photo.png").stat().st_ino)
         config = json.loads((folder / "config.json").read_text())["config"]["process"][0]
         self.assertEqual(config["train"]["lr"], 1e-4)
+        self.assertEqual(config["train"]["lr_scheduler"], "constant")
+        self.assertEqual(config["train"]["gradient_accumulation"], 1)
+        self.assertEqual(config["train"]["ema_config"], {"use_ema": False})
+        self.assertFalse(config["train"]["diff_output_preservation"])
+        self.assertTrue(config["train"]["cache_text_embeddings"])
+        self.assertTrue(config["train"]["gradient_checkpointing"])
+        self.assertTrue(config["train"]["skip_first_sample"])
+        self.assertFalse(config["train"]["disable_sampling"])
+        self.assertFalse(config["train"].get("unload_text_encoder", False))
         self.assertEqual(config["network"]["linear"], 16)
+        self.assertEqual(config["network"]["linear_alpha"], 16)
         self.assertEqual(config["datasets"][0]["resolution"], [512])
+        self.assertEqual(config["datasets"][0]["caption_dropout_rate"], 0.05)
         self.assertEqual(config["model"]["arch"], "zimage")
+        self.assertTrue(config["model"]["low_vram"])
+        self.assertTrue(config["model"]["compile"])
+        self.assertTrue(config["model"]["block_compile"])
+        self.assertFalse(config["model"]["layer_offloading"])
+        self.assertEqual(config["model"]["layer_offloading_transformer_percent"], 0.0)
+        self.assertEqual(config["model"]["layer_offloading_text_encoder_percent"], 0.0)
         self.assertIn("_bf16", config["model"]["name_or_path"])
         self.assertIn("_v2.safetensors", config["model"]["assistant_lora_path"])
         self.assertEqual(config["sample"]["guidance_scale"], 1)
         create = next(call.args for call in docker.call_args_list if call.args[0] == "create")
         self.assertIn("SEED=42", create)
+        self.assertIn("TORCHINDUCTOR_CACHE_DIR=/cache/inductor", create)
+        self.assertIn("TRITON_CACHE_DIR=/cache/triton", create)
+        self.assertTrue(any(arg.endswith(",dst=/job/dataset/_latent_cache") for arg in create))
         self.assertNotIn("--rm", create)
+
+    def test_performance_options_are_saved_for_each_job(self):
+        self.prepare_images()
+        configs = []
+        cases = (
+            ({"cacheTextEmbeddings": False, "transformerOffloadPercent": 0.3}, True, 1.0, False, 250),
+            ({"cacheTextEmbeddings": True, "transformerOffloadPercent": 0.1}, True, 1.0, False, 250),
+            ({"cacheTextEmbeddings": True, "transformerOffloadPercent": 0, "lowVram": False,
+              "gradientCheckpointing": False, "compileModel": False, "skipFirstSample": False, "sampleEvery": 0}, False, 0.0, True, 1),
+            ({"sampleEvery": 500}, False, 0.0, False, 500),
+        )
+        for overrides, expected_offload, expected_te_offload, expected_disable_sampling, expected_sample_every in cases:
+            with self.subTest(overrides=overrides):
+                with patch.object(training, "call_docker", return_value=result()):
+                    response = self.client.post("/api/training/start", json={**self.body, "settings": overrides})
+                self.assertEqual(response.status_code, 202, response.json)
+                path = training.TRAINING_DIR / response.json["trainingId"] / "config.json"
+                saved = path.read_text()
+                config = json.loads(saved)["config"]["process"][0]
+                self.assertEqual(config["model"]["layer_offloading"], expected_offload)
+                self.assertEqual(config["model"]["layer_offloading_text_encoder_percent"], expected_te_offload)
+                self.assertEqual(config["train"]["disable_sampling"], expected_disable_sampling)
+                self.assertEqual(config["sample"]["sample_every"], expected_sample_every)
+                if "lowVram" in overrides:
+                    self.assertEqual(config["model"]["low_vram"], overrides["lowVram"])
+                if "gradientCheckpointing" in overrides:
+                    self.assertEqual(config["train"]["gradient_checkpointing"], overrides["gradientCheckpointing"])
+                if "compileModel" in overrides:
+                    self.assertEqual(config["model"]["compile"], overrides["compileModel"])
+                    self.assertEqual(config["model"]["block_compile"], overrides["compileModel"])
+                if "skipFirstSample" in overrides:
+                    self.assertEqual(config["train"]["skip_first_sample"], overrides["skipFirstSample"])
+                configs.append((path, saved))
+        for path, saved in configs:
+            self.assertEqual(path.read_text(), saved)
+
+    def test_identical_datasets_reuse_latent_cache_and_changes_invalidate_it(self):
+        self.prepare_images()
+        mounts = []
+        for _ in range(2):
+            with patch.object(training, "call_docker", return_value=result()) as docker:
+                response = self.client.post("/api/training/start", json=self.body)
+                self.assertEqual(response.status_code, 202)
+                create = next(call.args for call in docker.call_args_list if call.args[0] == "create")
+                mounts.append(next(arg for arg in create if arg.endswith(",dst=/job/dataset/_latent_cache")))
+        self.assertEqual(mounts[0], mounts[1])
+        Image.new("RGB", (512, 512), "green").save(self.dataset / "photo.png")
+        with patch.object(training, "call_docker", return_value=result()) as docker:
+            response = self.client.post("/api/training/start", json=self.body)
+            self.assertEqual(response.status_code, 202)
+            create = next(call.args for call in docker.call_args_list if call.args[0] == "create")
+            changed_mount = next(arg for arg in create if arg.endswith(",dst=/job/dataset/_latent_cache"))
+        self.assertNotEqual(mounts[0], changed_mount)
+
+    def test_portrait_preview_uses_subject_context_and_training_resolution(self):
+        request = routes.LocalTrainingRequest.model_validate({
+            **self.body,
+            "modelInfo": {"name": "flg1", "type": "human",
+                          "characteristics": "age: 30, gender: male, eyeColor: brown, bodyType: average, ethnicity: white"},
+            "settings": {"resolution": "768"},
+        })
+        config = training.build_training_config(request, str(uuid4()))["config"]["process"][0]
+        self.assertEqual(config["datasets"][0]["resolution"], [768])
+        self.assertEqual((config["sample"]["width"], config["sample"]["height"]), (768, 768))
+        prompts = config["sample"]["prompts"]
+        self.assertEqual(len(prompts), 3)
+        for prompt in prompts:
+            self.assertIn("flg1, a 30-year-old white man with brown eyes and an average build", prompt)
+            self.assertNotIn("eyeColor:", prompt)
+
+    def test_phase_a_quality_options_and_dop_disables_cached_embeddings(self):
+        request = routes.LocalTrainingRequest.model_validate({
+            **self.body,
+            "modelInfo": {"name": "flg1", "type": "human"},
+            "settings": {
+                "loraRank": 16,
+                "loraAlpha": 8,
+                "lrScheduler": "cosine",
+                "gradientAccumulation": 2,
+                "useEma": True,
+                "diffOutputPreservation": True,
+                "cacheTextEmbeddings": True,
+                "transformerOffloadPercent": 0.0,
+            },
+        })
+        config = training.build_training_config(request, str(uuid4()))["config"]["process"][0]
+        self.assertEqual(config["network"]["linear_alpha"], 8)
+        self.assertEqual(config["train"]["lr_scheduler"], "cosine")
+        self.assertEqual(config["train"]["gradient_accumulation"], 2)
+        self.assertEqual(config["train"]["ema_config"], {"use_ema": True, "ema_decay": 0.99})
+        self.assertTrue(config["train"]["diff_output_preservation"])
+        self.assertEqual(config["train"]["diff_output_preservation_class"], "person")
+        self.assertEqual(config["train"]["diff_output_preservation_multiplier"], 1.0)
+        # DOP is mutually exclusive with cached embeddings and keeps TE layer offloading on.
+        self.assertFalse(config["train"]["cache_text_embeddings"])
+        self.assertTrue(config["model"]["layer_offloading"])
+        self.assertEqual(config["model"]["layer_offloading_text_encoder_percent"], 1.0)
+        linear_req = routes.LocalTrainingRequest.model_validate({**self.body, "settings": {"lrScheduler": "linear"}})
+        linear_cfg = training.build_training_config(linear_req, str(uuid4()))["config"]["process"][0]
+        self.assertEqual(linear_cfg["train"]["lr_scheduler_params"], {"start_factor": 1.0, "end_factor": 0.0})
+
+    def test_fifty_megapixel_images_are_accepted_and_oversized_rejected(self):
+        path = self.dataset / "phone50mp.png"
+        Image.new("L", (6128, 8160), 0).save(path)
+        (self.dataset / "phone50mp.txt").write_text("person_xyz outdoors")
+        out = self.root / "snap50"
+        out.mkdir()
+        self.assertEqual(training.prepare_dataset(str(self.dataset), out), 1)
+        Image.new("L", (7500, 7500), 0).save(path)
+        out2 = self.root / "snap56"
+        out2.mkdir()
+        with self.assertRaisesRegex(ValueError, "55 megapixels"):
+            training.prepare_dataset(str(self.dataset), out2)
 
     def test_unavailable_and_busy_engines(self):
         with patch.object(training, "call_docker", return_value=result(code=1)):
