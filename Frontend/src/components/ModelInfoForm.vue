@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onMounted, onUnmounted, ref } from 'vue';
+import { computed, onMounted, onUnmounted, ref, watch } from 'vue';
 import { Folder, Play, Loader2, CircleHelp, RefreshCw } from '@lucide/vue';
 import CharacteristicsForm from './CharacteristicsForm.vue';
 import ImageGuidelines from './ImageGuidelines.vue';
@@ -226,6 +226,30 @@ function onVisibilityChange() {
   if (active.value && jobId.value) void poll();
   if (captionActive.value && captionId.value) void pollCaptions();
 }
+watch(
+  gpu.activeTrainingId,
+  (liveId) => {
+    if (!liveId || liveId === jobId.value) return;
+    jobId.value = liveId;
+    rememberJob(liveId);
+    result.value = undefined;
+    error.value = '';
+    void poll();
+  },
+  { immediate: true },
+);
+watch(
+  gpu.activeCaptioningId,
+  (liveId) => {
+    if (!liveId || liveId === captionId.value) return;
+    captionId.value = liveId;
+    rememberCaption(liveId);
+    captionResult.value = undefined;
+    captionError.value = '';
+    void pollCaptions();
+  },
+  { immediate: true },
+);
 function rememberCaption(id: string) {
   try {
     localStorage.setItem('local-captioning-id', id);

@@ -43,10 +43,23 @@ function onVisibilityChange() {
   if (!document.hidden) void poll();
 }
 
+const activeTrainingId = computed(() =>
+  status.value.busy && status.value.operation === 'training'
+    ? status.value.jobId || ''
+    : '',
+);
+const activeCaptioningId = computed(() =>
+  status.value.busy && status.value.operation === 'captioning'
+    ? status.value.jobId || ''
+    : '',
+);
+
 export function useGpu() {
   return {
     busy,
     message,
+    activeTrainingId,
+    activeCaptioningId,
     refresh,
     claim(operation: NonNullable<GpuStatus['operation']>) {
       if (busy.value) return false;

@@ -75,6 +75,18 @@ class ModelDiscoveryTests(unittest.TestCase):
         path.symlink_to(outside)
         self.assertEqual([model["id"] for model in self.discover()["models"]], ["qwen-image-2.1-turbo"])
 
+    def test_z_image_prefers_bf16_and_falls_back_to_int8(self):
+        profile = MODEL_PROFILES["z-image-turbo"]
+        fallback = profile["diffusion_models_fallback"][0]
+        self.available["diffusion_models"].append(fallback)
+        self.component("diffusion_models", fallback)
+        models = {m["id"]: m for m in self.discover()["models"]}
+        self.assertEqual(models["z-image-turbo"]["diffusionModel"], "z_image_turbo_bf16.safetensors")
+
+        (self.root / "diffusion_models" / profile["diffusion_models"]).unlink()
+        models = {m["id"]: m for m in self.discover()["models"]}
+        self.assertEqual(models["z-image-turbo"]["diffusionModel"], fallback)
+
 
 if __name__ == "__main__":
     unittest.main()

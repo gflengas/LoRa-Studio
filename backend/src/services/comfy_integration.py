@@ -238,23 +238,38 @@ def delete_lora(lora_id):
     return {"status": "deleted", "id": lora_id}
 
 
+def resolve_component(category, profile, filenames):
+    candidates = [profile[category]]
+    if category == "diffusion_models":
+        candidates.extend(profile.get("diffusion_models_fallback", ()))
+    for candidate in candidates:
+        if component_available(category, candidate, filenames):
+            return candidate
+    return None
+
+
 def get_models():
     # ComfyUI supplies the filenames it can load; local headers identify compatible models.
     models = []
     categories = {category: call_comfy("GET", f"/models/{category}")
                   for category in ("diffusion_models", "text_encoders", "vae")}
     for model_id, profile in MODEL_PROFILES.items():
-        if all(component_available(category, profile[category], filenames)
-               for category, filenames in categories.items()):
-            models.append({"id": model_id, **{key: profile[key] for key in
-                           ("name", "family", "defaults", "fixedSteps")}})
+        resolved = {category: resolve_component(category, profile, filenames)
+                    for category, filenames in categories.items()}
+        if all(resolved.values()):
+            models.append({
+                "id": model_id,
+                **{key: profile[key] for key in ("name", "family", "defaults", "fixedSteps")},
+                "diffusionModel": resolved["diffusion_models"],
+            })
     loras = get_loras(call_comfy("GET", "/models/loras"))
     return {"models": models, "loras": loras, "inferenceAvailable": bool(models)}
 
 
 def start_inference(settings):
     catalog = get_models()
-    if settings.modelId not in [model["id"] for model in catalog["models"]]:
+    selected_model = next((model for model in catalog["models"] if model["id"] == settings.modelId), None)
+    if selected_model is None:
         raise ValueError("Select an available model")
     if settings.loraId:
         lora = next((item for item in catalog.get("loras", []) if item["id"] == settings.loraId), None)
@@ -263,7 +278,7 @@ def start_inference(settings):
         if lora["baseModelId"] != settings.modelId:
             raise ValueError("The selected LoRA is not compatible with this base model.")
     seed = settings.seed if settings.seed is not None else secrets.randbits(32)
-    workflow = create_workflow(settings, seed)
+    workflow = create_workflow(settings, seed, diffusion_model=selected_model.get("diffusionModel"))
 
     with gpu_operation("inference") as gpu:
         # Persist identity before submitting, including if the HTTP response is lost.
