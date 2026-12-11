@@ -70,7 +70,10 @@ class TrainingTests(unittest.TestCase):
         with patch.object(training, "call_docker") as docker, patch.object(routes, "get_models") as comfy:
             response = self.client.get("/api/training/models")
             self.assertEqual(response.status_code, 200)
-            self.assertEqual(response.json["models"], [{"id": "z-image-turbo", "name": "Z-Image Turbo"}])
+            self.assertEqual(response.json["models"], [
+                {"id": "z-image-turbo", "name": "Z-Image Turbo"},
+                {"id": "flux-1-dev", "name": "FLUX.1 Dev"},
+            ])
             docker.assert_not_called()
             comfy.assert_not_called()
 
@@ -427,6 +430,31 @@ class TrainingTests(unittest.TestCase):
         self.assertEqual((training.MODELS_DIR / "loras" / expected_id).read_bytes(), ckpt.read_bytes())
         self.assertEqual(published.json["job"]["samples"][0]["checkpointAvailable"], True)
         self.assertEqual(published.json["job"]["samples"][0]["publishedLoraId"], expected_id)
+
+    def test_flux_1_dev_training_config_enables_16gb_offloading_and_flux_sampling(self):
+        req = routes.LocalTrainingRequest.model_validate({
+            **self.body,
+            "modelId": "flux-1-dev",
+            "settings": {"resolution": "768", "lowVram": True, "transformerOffloadPercent": 0.0, "compileModel": True},
+        })
+        cfg = training.build_training_config(req, str(uuid4()))["config"]["process"][0]
+        self.assertTrue(cfg["model"]["is_flux"])
+        self.assertTrue(cfg["model"]["layer_offloading"])
+        self.assertEqual(cfg["model"]["layer_offloading_transformer_percent"], 0.60)
+        self.assertEqual(cfg["sample"]["neg"], "")
+        self.assertFalse(cfg["model"]["compile"])
+        self.assertEqual(cfg["train"]["timestep_type"], "sigmoid")
+        self.assertEqual((cfg["sample"]["guidance_scale"], cfg["sample"]["sample_steps"]), (3.5, 20))
+
+        # With lowVram off (24GB+ GPUs), offload stays 0 and torch.compile stays enabled.
+        high_vram_req = routes.LocalTrainingRequest.model_validate({
+            **self.body,
+            "modelId": "flux-1-dev",
+            "settings": {"lowVram": False, "transformerOffloadPercent": 0.0, "compileModel": True},
+        })
+        high_cfg = training.build_training_config(high_vram_req, str(uuid4()))["config"]["process"][0]
+        self.assertFalse(high_cfg["model"]["layer_offloading"])
+        self.assertTrue(high_cfg["model"]["compile"])
 
 
 if __name__ == "__main__":

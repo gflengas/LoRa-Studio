@@ -11,7 +11,7 @@ from functools import lru_cache
 from uuid import UUID, uuid4
 
 import httpx
-from src.config import COMFYUI_URL, MODELS_DIR, INFERENCE_OUTPUT, TRAINING_DIR
+from src.config import COMFYUI_URL, COMFYUI_OUTPUT, MODELS_DIR, INFERENCE_OUTPUT, TRAINING_DIR
 from src.services.comfy_workflows import MODEL_PROFILES, create_workflow
 from src.services.gpu_resources import gpu_operation, watch_gpu
 
@@ -90,6 +90,9 @@ def lora_base_model(header):
         if (re.search(r"(?:^|_)transformer_blocks_\d+_(?:attn|img_mlp|img_mod|txt_mlp|txt_mod)_", module)
                 and 4096 in (a[1], b[0])):
             families.add("qwen-image-2.1-turbo")
+        if (re.search(r"(?:^|_)(?:single_)?transformer_blocks_\d+_(?:attn|ff|ff_context|norm\d*|proj_mlp|proj_out)|(?:^|_)(?:double|single)_blocks_\d+_(?:img_attn|txt_attn|img_mlp|txt_mlp|img_mod|txt_mod|linear\d|modulation)", module)
+                and 3072 in (a[1], b[0])):
+            families.add("flux-1-dev")
     matrices = {key for key in header if re.search(r"\.(?:lora_A|lora_B|lora_down|lora_up)(?:\.default)?\.weight$", key)}
     return next(iter(families)) if pairs and len(families) == 1 and matched == matrices else None
 
@@ -239,7 +242,10 @@ def delete_lora(lora_id):
 
 
 def resolve_component(category, profile, filenames):
-    candidates = [profile[category]]
+    spec = profile[category]
+    if isinstance(spec, (tuple, list)):
+        return list(spec) if all(component_available(category, item, filenames) for item in spec) else None
+    candidates = [spec]
     if category == "diffusion_models":
         candidates.extend(profile.get("diffusion_models_fallback", ()))
     for candidate in candidates:
@@ -278,17 +284,63 @@ def start_inference(settings):
         if lora["baseModelId"] != settings.modelId:
             raise ValueError("The selected LoRA is not compatible with this base model.")
     seed = settings.seed if settings.seed is not None else secrets.randbits(32)
-    workflow = create_workflow(settings, seed, diffusion_model=selected_model.get("diffusionModel"))
+    job_id = str(uuid4())
+    workflow = create_workflow(settings, seed, diffusion_model=selected_model.get("diffusionModel"), job_id=job_id)
 
     with gpu_operation("inference") as gpu:
         # Persist identity before submitting, including if the HTTP response is lost.
         INFERENCE_OUTPUT.mkdir(parents=True, exist_ok=True)
-        job_id = str(uuid4())
         job = {"seed": seed, "settings": settings.model_dump()}
         (INFERENCE_OUTPUT / f"{job_id}.json").write_text(json.dumps(job))
         watch_gpu(gpu, job_id)
         call_comfy("POST", "/prompt", json={"prompt": workflow, "prompt_id": job_id})
         return {"status": "queued", "jobId": job_id}
+
+
+PNG_SIGNATURE = b"\x89PNG\r\n\x1a\n"
+PNG_IEND = b"\x00\x00\x00\x00IEND\xaeB\x60\x82"
+
+
+def _is_complete_png(data):
+    return len(data) > len(PNG_SIGNATURE) + len(PNG_IEND) and data.startswith(PNG_SIGNATURE) and data.endswith(PNG_IEND)
+
+
+def _atomic_write_bytes(target, data):
+    with tempfile.NamedTemporaryFile(mode="wb", dir=target.parent, delete=False) as temp:
+        temp.write(data)
+    os.replace(temp.name, target)
+
+
+def _image_payload(job_id, job, index):
+    settings = job["settings"]
+    return {
+        "index": index,
+        "url": f"/api/inference/images/{job_id}_{index}.png",
+        "seed": (job["seed"] + index) % 4294967296,
+        "width": settings["width"],
+        "height": settings["height"],
+    }
+
+
+def _collect_partial_images(job_id, job):
+    """Stage finished SaveImage PNGs as ComfyUI writes them so the UI can stream outputs live."""
+    total = job["settings"]["images"]
+    ready = []
+    comfy_dir = COMFYUI_OUTPUT / "LoRA-Studio"
+    for index in range(total):
+        target = INFERENCE_OUTPUT / f"{job_id}_{index}.png"
+        if not target.is_file():
+            source = comfy_dir / f"{job_id}_{index}_00001_.png"
+            try:
+                if source.is_file() and not source.is_symlink():
+                    data = source.read_bytes()
+                    if _is_complete_png(data):
+                        _atomic_write_bytes(target, data)
+            except OSError:
+                pass
+        if target.is_file():
+            ready.append(_image_payload(job_id, job, index))
+    return ready
 
 
 def get_inference_status(job_id):
@@ -304,7 +356,13 @@ def get_inference_status(job_id):
         queue = call_comfy("GET", "/queue")
         for key, status in [("queue_running", "running"), ("queue_pending", "queued")]:
             if any(item[1] == job_id for item in queue.get(key, [])):
-                return {"status": status}
+                partial = _collect_partial_images(job_id, job) if status == "running" else []
+                return {
+                    "status": status,
+                    "images": partial,
+                    "completedCount": len(partial),
+                    "totalCount": settings["images"],
+                }
         # Check again in case the job completed between the two requests.
         history = call_comfy("GET", f"/history/{job_id}").get(job_id)
         if not history:
@@ -313,7 +371,13 @@ def get_inference_status(job_id):
     if history.get("status", {}).get("status_str") == "error":
         return {"status": "failed", "message": "ComfyUI could not generate the image. Check its container logs."}
     if not history.get("status", {}).get("completed"):
-        return {"status": "running"}
+        partial = _collect_partial_images(job_id, job)
+        return {
+            "status": "running",
+            "images": partial,
+            "completedCount": len(partial),
+            "totalCount": settings["images"],
+        }
 
     # Copy completed images to the app so they remain available after stopping Docker.
     images = []
@@ -321,17 +385,21 @@ def get_inference_status(job_id):
         outputs = history.get("outputs", {}).get(str(12 + index * 3), {}).get("images", [])
         if not outputs:
             return {"status": "failed", "message": "ComfyUI returned no image for this generation."}
-        output = outputs[0]
-        response = httpx.get(f"{COMFYUI_URL}/view", params={
-            "filename": output["filename"], "subfolder": output.get("subfolder", ""), "type": "output"
-        }, timeout=30)
-        response.raise_for_status()
-        filename = f"{job_id}_{index}.png"
-        (INFERENCE_OUTPUT / filename).write_bytes(response.content)
-        images.append({"url": f"/api/inference/images/{filename}",
-                       "seed": (job["seed"] + index) % 4294967296,
-                       "width": settings["width"], "height": settings["height"]})
-    job["result"] = {"status": "completed", "images": images}
+        target = INFERENCE_OUTPUT / f"{job_id}_{index}.png"
+        if not target.is_file():
+            output = outputs[0]
+            response = httpx.get(f"{COMFYUI_URL}/view", params={
+                "filename": output["filename"], "subfolder": output.get("subfolder", ""), "type": "output"
+            }, timeout=30)
+            response.raise_for_status()
+            _atomic_write_bytes(target, response.content)
+        images.append(_image_payload(job_id, job, index))
+    job["result"] = {
+        "status": "completed",
+        "images": images,
+        "completedCount": len(images),
+        "totalCount": settings["images"],
+    }
     # Atomic replacement prevents overlapping status requests from reading partial JSON.
     with tempfile.NamedTemporaryFile(mode="w", dir=INFERENCE_OUTPUT, delete=False) as temp:
         json.dump(job, temp)

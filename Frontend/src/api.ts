@@ -167,6 +167,11 @@ export async function generateImages(
   loraId: string,
   settings: GenerationSettings,
   onStatus?: (status: string) => void,
+  onProgress?: (
+    images: GenerationResult['images'],
+    completedCount: number,
+    totalCount: number,
+  ) => void,
 ) {
   const job = await request<{ jobId: string; status: string }>('/inference', {
     method: 'POST',
@@ -183,10 +188,22 @@ export async function generateImages(
         message?: string;
       }
     >(`/inference/${job.jobId}`, { method: 'GET' });
+    const partial = result.images ?? [];
+    const total = result.totalCount ?? settings.images;
+    const completed = result.completedCount ?? partial.length;
+    if (partial.length) {
+      onProgress?.(partial, completed, total);
+    }
     if (result.status === 'completed') return result;
     if (result.status === 'failed')
       throw new Error(result.message || 'Generation failed.');
-    onStatus?.(result.status === 'queued' ? 'Queued' : 'Generating');
+    if (result.status === 'queued') {
+      onStatus?.('Queued');
+    } else if (total > 1) {
+      onStatus?.(`Generating (${completed}/${total})`);
+    } else {
+      onStatus?.('Generating');
+    }
   }
   throw new Error(
     'Stopped waiting after 30 minutes. The job may still be running in ComfyUI.',

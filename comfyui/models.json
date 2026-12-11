@@ -46,5 +46,29 @@
     "destination": "models/vae/qwen_image_2.1_vae_bf16.safetensors",
     "size": 675509688,
     "sha256": "bb21f7473051e1ac368515dd3f2e15cd44d7a11748ee8823e1ddca3e4876b7c9"
+  },
+  {
+    "repo": "Kijai/flux-fp8",
+    "revision": "2ef6f85f9f4b94634f995ba0bfa84fd3ab865c1d",
+    "file": "flux1-dev-fp8-e4m3fn.safetensors",
+    "destination": "models/diffusion_models/flux1-dev-fp8-e4m3fn.safetensors",
+    "size": 11901525888,
+    "sha256": "47d8dbdc6da6e996ff31567476c0a549afd1a99554b20af2be57f0ccfa93aa36"
+  },
+  {
+    "repo": "comfyanonymous/flux_text_encoders",
+    "revision": "6af2a98e3f615bdfa612fbd85da93d1ed5f69ef5",
+    "file": "clip_l.safetensors",
+    "destination": "models/text_encoders/clip_l.safetensors",
+    "size": 246144152,
+    "sha256": "660c6f5b1abae9dc498ac2d21e1347d2abdb0cf6c0c0c8576cd796491d9a6cdd"
+  },
+  {
+    "repo": "comfyanonymous/flux_text_encoders",
+    "revision": "6af2a98e3f615bdfa612fbd85da93d1ed5f69ef5",
+    "file": "t5xxl_fp8_e4m3fn.safetensors",
+    "destination": "models/text_encoders/t5xxl_fp8_e4m3fn.safetensors",
+    "size": 4893934904,
+    "sha256": "7d330da4816157540d6bb7838bf63a0f02f573fc48ca4d8de34bb0cbfd514f09"
   }
 ]

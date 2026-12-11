@@ -22,11 +22,19 @@ class LoraTests(unittest.TestCase):
         self.client = app.test_client()
 
     def adapter(self, name, family="z", width=None, metadata=None, kohya=False):
-        module = "diffusion_model.layers.0.attention.to_q" if family == "z" else "transformer.transformer_blocks.0.attn.to_q"
-        width = width or (3840 if family == "z" else 4096)
+        if family == "z":
+            module, default_w = "diffusion_model.layers.0.attention.to_q", 3840
+        elif family == "flux":
+            module, default_w = "transformer.transformer_blocks.0.attn.to_q", 3072
+        else:
+            module, default_w = "transformer.transformer_blocks.0.attn.to_q", 4096
+        width = width or default_w
         down, up = "lora_A", "lora_B"
         if kohya:
-            module = "lora_unet_" + module.replace("diffusion_model.", "").replace(".", "_")
+            if family == "flux":
+                module = "lora_unet_double_blocks_0_img_attn_qkv"
+            else:
+                module = "lora_unet_" + module.replace("diffusion_model.", "").replace(".", "_")
             down, up = "lora_down", "lora_up"
         header, offset = {"__metadata__": metadata or {}}, 0
         for suffix, shape in [(down, [2, width]), (up, [width, 2])]:
@@ -45,12 +53,21 @@ class LoraTests(unittest.TestCase):
     def test_architecture_and_compatibility_use_shapes_instead_of_filenames(self):
         self.adapter("arbitrary.safetensors")
         self.adapter("nested/other.safetensors", "qwen")
-        self.adapter("old-qwen.safetensors", "qwen", width=3072)
+        self.adapter("flux-portrait.safetensors", "flux")
+        self.adapter("flux-kohya.safetensors", "flux", kohya=True)
+        self.adapter("old-qwen.safetensors", "qwen", width=2048)
         self.adapter("kohya.safetensors", kohya=True)
-        loras = comfy.get_loras(["arbitrary.safetensors", "nested/other.safetensors", "old-qwen.safetensors", "kohya.safetensors"])
+        loras = comfy.get_loras([
+            "arbitrary.safetensors", "nested/other.safetensors", "flux-portrait.safetensors",
+            "flux-kohya.safetensors", "old-qwen.safetensors", "kohya.safetensors",
+        ])
         self.assertEqual({item["id"]: item["baseModelId"] for item in loras}, {
-            "arbitrary.safetensors": "z-image-turbo", "kohya.safetensors": "z-image-turbo",
-            "nested/other.safetensors": "qwen-image-2.1-turbo"})
+            "arbitrary.safetensors": "z-image-turbo",
+            "kohya.safetensors": "z-image-turbo",
+            "flux-portrait.safetensors": "flux-1-dev",
+            "flux-kohya.safetensors": "flux-1-dev",
+            "nested/other.safetensors": "qwen-image-2.1-turbo",
+        })
 
     def test_partial_corrupt_escaping_and_orphaned_adapters_are_excluded(self):
         valid = self.adapter("valid.safetensors")
@@ -100,7 +117,7 @@ class LoraTests(unittest.TestCase):
             engine.assert_not_called()
 
     def test_loader_is_before_model_sampling_and_qwen_cache_including_strength_zero(self):
-        for model in ("z-image-turbo", "qwen-image-2.1-turbo"):
+        for model in ("z-image-turbo", "flux-1-dev", "qwen-image-2.1-turbo"):
             for strength in (0, 0.75):
                 settings = InferenceRequest(modelId=model, prompt="A portrait", loraId="style.safetensors", strength=strength)
                 graph = create_workflow(settings, 42)

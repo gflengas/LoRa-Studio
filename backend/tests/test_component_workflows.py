@@ -18,12 +18,20 @@ class ComponentWorkflowTests(unittest.TestCase):
                     if isinstance(value, list):
                         self.assertIn(value[0], graph)
             self.assertEqual([graph[str(12 + i * 3)]["class_type"] for i in range(4)], ["SaveImage"] * 4)
-            if model_id == "z-image-turbo":
+            if model_id in ("z-image-turbo", "flux-1-dev"):
                 self.assertEqual(graph["13"]["inputs"]["seed"], 0)
             else:
                 self.assertEqual(graph["41"]["inputs"]["noise_seed"], 0)
+            if model_id == "flux-1-dev":
+                self.assertEqual(graph["5"]["class_type"], "DualCLIPLoader")
+                self.assertEqual(graph["60"]["class_type"], "FluxGuidance")
+                self.assertEqual(graph["60"]["inputs"]["guidance"], 3.5)
+                self.assertEqual(graph["7"]["class_type"], "ModelSamplingFlux")
+                custom = comfy.create_workflow(self.settings(model_id, guidance=2.2), 1)
+                self.assertEqual(custom["60"]["inputs"]["guidance"], 2.2)
             latent = graph["4"]["class_type"]
             expected = {"z-image-turbo": "EmptySD3LatentImage",
+                        "flux-1-dev": "EmptySD3LatentImage",
                         "qwen-image-2.1-turbo": "EmptyLatentImage"}[model_id]
             self.assertEqual(latent, expected)
 

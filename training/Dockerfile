@@ -17,5 +17,7 @@ RUN printf 'torch==2.13.0\ntorchvision==0.28.0\ntorchaudio==2.11.0\n' > /tmp/tor
     && pip install -c /tmp/torch-constraints.txt torch torchvision torchaudio \
        --index-url https://download.pytorch.org/whl/cu130 \
     && pip install -c /tmp/torch-constraints.txt -r requirements.txt
+COPY patch_flux_16gb.py /tmp/patch_flux_16gb.py
+RUN python /tmp/patch_flux_16gb.py && rm /tmp/patch_flux_16gb.py
 USER 1000:1000
 ENTRYPOINT ["python", "run.py"]

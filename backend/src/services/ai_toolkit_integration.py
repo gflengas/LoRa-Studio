@@ -10,7 +10,7 @@ from contextlib import contextmanager
 from uuid import uuid4
 
 from src.config import (
-    PROJECT_ROOT, MODELS_DIR, TRAINING_DIR, TRAINING_OUTPUT, TRAINING_IMAGE,
+    PROJECT_ROOT, MODELS_DIR, TRAINING_DIR, TRAINING_OUTPUT, TRAINING_IMAGE, FLUX_DEV_MODEL,
 )
 from src.services.caption_prompts import format_subject_description
 from src.services.gpu_resources import gpu_operation, watch_gpu
@@ -26,7 +26,10 @@ class TrainingBusy(RuntimeError):
 
 def get_training_models():
     # AI Toolkit downloads/caches its own weights when training starts.
-    return {"models": [{"id": "z-image-turbo", "name": "Z-Image Turbo"}]}
+    return {"models": [
+        {"id": "z-image-turbo", "name": "Z-Image Turbo"},
+        {"id": "flux-1-dev", "name": "FLUX.1 Dev"},
+    ]}
 
 
 def call_docker(*args, timeout=30):
@@ -175,8 +178,14 @@ def build_training_config(req, job_id):
     resolutions = [int(size) for size in settings.resolution.split(",")]
     # Differential Output Preservation requires runtime text encoding and cannot be combined with cached embeddings.
     cache_text_embeddings = settings.cacheTextEmbeddings and not settings.diffOutputPreservation
+    is_flux = req.modelId == "flux-1-dev"
+    # FLUX.1 Dev (12B FP8) needs ~60% layer offloading on 16 GB GPUs when lowVram is enabled.
+    transformer_offload = (
+        0.60 if is_flux and settings.lowVram and settings.transformerOffloadPercent == 0.0
+        else settings.transformerOffloadPercent
+    )
     # Disable CPU<->GPU layer offloading hooks completely when no layers are offloaded.
-    layer_offloading = settings.transformerOffloadPercent > 0 or not cache_text_embeddings
+    layer_offloading = transformer_offload > 0 or not cache_text_embeddings
     lora_alpha = settings.loraAlpha if settings.loraAlpha is not None else settings.loraRank
     dop_class = {"human": "person", "pet": "pet", "item": "object"}[req.modelInfo.type]
     train_config = {
@@ -189,7 +198,7 @@ def build_training_config(req, job_id):
         "cache_text_embeddings": cache_text_embeddings,
         "skip_first_sample": settings.skipFirstSample,
         "disable_sampling": disable_sampling,
-        "noise_scheduler": "flowmatch", "timestep_type": "weighted",
+        "noise_scheduler": "flowmatch", "timestep_type": "sigmoid" if is_flux else "weighted",
         "optimizer": settings.optimizer, "lr": settings.learningRate,
         "lr_scheduler": settings.lrScheduler,
         "ema_config": {"use_ema": True, "ema_decay": 0.99} if settings.useEma else {"use_ema": False},
@@ -201,6 +210,34 @@ def build_training_config(req, job_id):
     if settings.diffOutputPreservation:
         train_config["diff_output_preservation_multiplier"] = 1.0
         train_config["diff_output_preservation_class"] = dop_class
+    if is_flux:
+        compile_enabled = settings.compileModel and transformer_offload == 0.0
+        model_config = {
+            "name_or_path": FLUX_DEV_MODEL,
+            "is_flux": True, "quantize": True, "qtype": "qfloat8",
+            "quantize_te": True, "qtype_te": "qfloat8", "low_vram": settings.lowVram,
+            "layer_offloading": layer_offloading,
+            "layer_offloading_transformer_percent": transformer_offload,
+            "layer_offloading_text_encoder_percent": 1.0 if (layer_offloading or settings.lowVram) else 0.0,
+            "compile": compile_enabled,
+            "block_compile": compile_enabled,
+        }
+        sample_guidance, sample_steps = 3.5, 20
+    else:
+        model_config = {
+            # Force full precision for the adapter merge before runtime quantization.
+            "name_or_path": "Comfy-Org/z_image_turbo/split_files/diffusion_models/z_image_turbo_bf16.safetensors",
+            "extras_name_or_path": "Tongyi-MAI/Z-Image-Turbo",
+            "arch": "zimage", "quantize": True, "qtype": "qfloat8",
+            "quantize_te": True, "qtype_te": "qfloat8", "low_vram": settings.lowVram,
+            "layer_offloading": layer_offloading,
+            "layer_offloading_transformer_percent": transformer_offload,
+            "layer_offloading_text_encoder_percent": 1.0 if layer_offloading else 0.0,
+            "compile": settings.compileModel,
+            "block_compile": settings.compileModel,
+            "assistant_lora_path": "ostris/zimage_turbo_training_adapter/zimage_turbo_training_adapter_v2.safetensors",
+        }
+        sample_guidance, sample_steps = 1, 9
     return {"job": "extension", "config": {
         "name": req.modelInfo.name,
         "process": [{
@@ -215,23 +252,13 @@ def build_training_config(req, job_id):
                 "resolution": resolutions,
             }],
             "train": train_config,
-            "model": {
-                # Force full precision for the adapter merge before runtime quantization.
-                "name_or_path": "Comfy-Org/z_image_turbo/split_files/diffusion_models/z_image_turbo_bf16.safetensors",
-                "extras_name_or_path": "Tongyi-MAI/Z-Image-Turbo",
-                "arch": "zimage", "quantize": True, "qtype": "qfloat8",
-                "quantize_te": True, "qtype_te": "qfloat8", "low_vram": settings.lowVram,
-                "layer_offloading": layer_offloading,
-                "layer_offloading_transformer_percent": settings.transformerOffloadPercent,
-                "layer_offloading_text_encoder_percent": 1.0 if layer_offloading else 0.0,
-                "compile": settings.compileModel,
-                "block_compile": settings.compileModel,
-                "assistant_lora_path": "ostris/zimage_turbo_training_adapter/zimage_turbo_training_adapter_v2.safetensors",
-            },
+            "model": model_config,
             "sample": {
                 "sampler": "flowmatch", "sample_every": max(1, sample_interval),
                 "width": max(resolutions), "height": max(resolutions),
-                "seed": settings.seed, "walk_seed": False, "guidance_scale": 1, "sample_steps": 9,
+                "seed": settings.seed, "walk_seed": False,
+                "guidance_scale": sample_guidance, "sample_steps": sample_steps,
+                "neg": "",
                 "prompts": build_sample_prompts(req.modelInfo),
             },
         }],
@@ -278,6 +305,7 @@ def train_LoRa_locally(req):
         write_job(job)
         watch_gpu(gpu, job_id)
         try:
+            extra_env = ["--env", f"HF_TOKEN={os.getenv('HF_TOKEN')}"] if os.getenv("HF_TOKEN") else []
             created = call_docker(
                 "create", "--name", container, "--label", label, "--gpus", "all",
                 "--restart", "no", "--user", f"{os.getuid()}:{os.getgid()}",
@@ -285,6 +313,7 @@ def train_LoRa_locally(req):
                 "--env", "PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True",
                 "--env", "TORCHINDUCTOR_CACHE_DIR=/cache/inductor",
                 "--env", "TRITON_CACHE_DIR=/cache/triton",
+                *extra_env,
                 "--shm-size", "2g", "--log-opt", "max-size=10m", "--log-opt", "max-file=2",
                 "--mount", f"type=bind,src={folder},dst=/job",
                 "--mount", f"type=bind,src={latent_cache},dst=/job/dataset/_latent_cache",

@@ -43,7 +43,7 @@ class LocalModelInfo(BaseModel):
 
 class LocalTrainingRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
-    modelId: Literal["z-image-turbo"] = "z-image-turbo"
+    modelId: Literal["z-image-turbo", "flux-1-dev"] = "z-image-turbo"
     modelInfo: LocalModelInfo
     settings: LocalTrainingSettings = Field(default_factory=LocalTrainingSettings)
     datasetPath: str = Field(min_length=1, max_length=4096)
@@ -58,7 +58,7 @@ class CaptioningRequest(BaseModel):
 
 class InferenceRequest(BaseModel):
     model_config = ConfigDict(extra="forbid", allow_inf_nan=False)
-    modelId: Literal["z-image-turbo", "qwen-image-2.1-turbo"]
+    modelId: Literal["z-image-turbo", "qwen-image-2.1-turbo", "flux-1-dev"]
     prompt: str = Field(min_length=1, max_length=8000)
     width: int = Field(default=1024, ge=512, le=1280, strict=True)
     height: int = Field(default=1024, ge=512, le=1280, strict=True)
@@ -67,6 +67,7 @@ class InferenceRequest(BaseModel):
     seed: Optional[int] = Field(default=None, ge=0, le=4294967295, strict=True)
     loraId: Optional[str] = Field(default=None, max_length=1024)
     strength: float = Field(default=0.8, ge=0, le=2)
+    guidance: Optional[float] = Field(default=None, ge=1.0, le=6.0)
 
     @field_validator("width", "height")
     @classmethod
@@ -79,6 +80,8 @@ class InferenceRequest(BaseModel):
     def validate_total_pixels(self):
         if self.width * self.height > 1_310_720:
             raise ValueError("Image size exceeds maximum supported area (1.31 MP)")
+        if self.guidance is not None and self.modelId != "flux-1-dev":
+            raise ValueError("Model guidance is only supported for FLUX.1 Dev")
         return self
 
     @field_validator("prompt")

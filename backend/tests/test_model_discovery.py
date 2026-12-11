@@ -20,8 +20,12 @@ class ModelDiscoveryTests(unittest.TestCase):
         self.available = {category: [] for category in ("diffusion_models", "text_encoders", "vae")}
         for profile in MODEL_PROFILES.values():
             for category in self.available:
-                self.available[category].append(profile[category])
-                self.component(category, profile[category])
+                spec = profile[category]
+                items = spec if isinstance(spec, (tuple, list)) else (spec,)
+                for item in items:
+                    if item not in self.available[category]:
+                        self.available[category].append(item)
+                        self.component(category, item)
         self.available["loras"] = []
 
     def component(self, category, name):
@@ -41,7 +45,7 @@ class ModelDiscoveryTests(unittest.TestCase):
     def test_only_complete_supported_packages_are_listed(self):
         catalog = self.discover()
         self.assertEqual([model["id"] for model in catalog["models"]],
-                         ["z-image-turbo", "qwen-image-2.1-turbo"])
+                         ["z-image-turbo", "flux-1-dev", "qwen-image-2.1-turbo"])
         self.assertTrue(catalog["inferenceAvailable"])
         self.component("diffusion_models", "unrelated-model.safetensors")
         self.available["diffusion_models"].append("unrelated-model.safetensors")
@@ -59,13 +63,13 @@ class ModelDiscoveryTests(unittest.TestCase):
         profile = MODEL_PROFILES["qwen-image-2.1-turbo"]
         path = self.root / "diffusion_models" / profile["diffusion_models"]
         path.write_bytes(path.read_bytes()[:-1])
-        self.assertEqual([model["id"] for model in self.discover()["models"]], ["z-image-turbo"])
+        self.assertEqual([model["id"] for model in self.discover()["models"]], ["z-image-turbo", "flux-1-dev"])
         path.write_bytes(b"broken")
-        self.assertEqual([model["id"] for model in self.discover()["models"]], ["z-image-turbo"])
+        self.assertEqual([model["id"] for model in self.discover()["models"]], ["z-image-turbo", "flux-1-dev"])
         self.component("diffusion_models", profile["diffusion_models"])
-        self.assertEqual(len(self.discover()["models"]), 2)
+        self.assertEqual(len(self.discover()["models"]), 3)
         path.unlink()
-        self.assertEqual([model["id"] for model in self.discover()["models"]], ["z-image-turbo"])
+        self.assertEqual([model["id"] for model in self.discover()["models"]], ["z-image-turbo", "flux-1-dev"])
 
     def test_symlink_outside_model_folder_is_excluded(self):
         profile = MODEL_PROFILES["z-image-turbo"]
@@ -74,6 +78,12 @@ class ModelDiscoveryTests(unittest.TestCase):
         path.replace(outside)
         path.symlink_to(outside)
         self.assertEqual([model["id"] for model in self.discover()["models"]], ["qwen-image-2.1-turbo"])
+
+    def test_flux_requires_both_text_encoders(self):
+        flux = MODEL_PROFILES["flux-1-dev"]
+        (self.root / "text_encoders" / flux["text_encoders"][1]).unlink()
+        self.assertEqual([model["id"] for model in self.discover()["models"]],
+                         ["z-image-turbo", "qwen-image-2.1-turbo"])
 
     def test_z_image_prefers_bf16_and_falls_back_to_int8(self):
         profile = MODEL_PROFILES["z-image-turbo"]

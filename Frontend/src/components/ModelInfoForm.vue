@@ -442,6 +442,10 @@ onUnmounted(() => {
                 <RefreshCw :class="{ spin: modelsLoading }" />
               </button>
             </div>
+            <p v-if="trainingModelId === 'flux-1-dev'" class="muted">
+              FLUX.1 Dev (12B non-distilled): higher portrait fidelity; uses
+              automatic 60% layer offloading on 16 GB GPUs when Low VRAM is on.
+            </p>
             <p v-if="modelsError" class="error" role="alert">
               {{ modelsError }}
             </p>

@@ -107,7 +107,7 @@ export function parseTrainingProgress(
         lastLatentProgress = { done, total, idx: i };
       } else if (/^Caching text embeddings/i.test(label)) {
         lastTextProgress = { done, total, idx: i };
-      } else if (/^Generating Samples/i.test(label)) {
+      } else if (/^Generating (?:Samples|Images)/i.test(label)) {
         lastSampleProgress = { done, total, idx: i };
       } else {
         step = done;

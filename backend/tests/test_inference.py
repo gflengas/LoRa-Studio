@@ -15,7 +15,10 @@ class InferenceTests(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)
-        self.output = Path(self.temp.name)
+        self.output = Path(self.temp.name) / "inference"
+        self.comfy_output = Path(self.temp.name) / "comfyui"
+        self.output.mkdir()
+        self.comfy_output.mkdir()
         for name in ("gpu_operation", "watch_gpu"):
             override = patch.object(comfy, name)
             override.start()
@@ -24,6 +27,9 @@ class InferenceTests(unittest.TestCase):
             override = patch.object(module, "INFERENCE_OUTPUT", self.output)
             override.start()
             self.addCleanup(override.stop)
+        comfy_out_override = patch.object(comfy, "COMFYUI_OUTPUT", self.comfy_output)
+        comfy_out_override.start()
+        self.addCleanup(comfy_out_override.stop)
         self.client = app.test_client()
         self.body = {"modelId": "z-image-turbo", "prompt": "A portrait photograph", "seed": 0}
 
@@ -81,6 +87,43 @@ class InferenceTests(unittest.TestCase):
                 self.assertEqual(image_response.data, b"png-image")
         self.assertEqual(self.client.get(f"/api/inference/images/{job_id}.json").status_code, 404)
         self.assertEqual(self.client.get(f"/api/inference/{uuid4()}").status_code, 404)
+
+    def test_running_generation_streams_completed_partial_images(self):
+        job_id = str(uuid4())
+        (self.output / f"{job_id}.json").write_text(json.dumps({
+            "seed": 100, "settings": {"width": 896, "height": 1152, "images": 3}
+        }))
+        comfy_dir = self.comfy_output / "LoRA-Studio"
+        comfy_dir.mkdir(parents=True)
+        valid_png = comfy.PNG_SIGNATURE + b"IHDRdata" + comfy.PNG_IEND
+        # Image 0 is finished, image 1 is still being written (truncated), image 2 hasn't started.
+        (comfy_dir / f"{job_id}_0_00001_.png").write_bytes(valid_png)
+        (comfy_dir / f"{job_id}_1_00001_.png").write_bytes(comfy.PNG_SIGNATURE + b"partial")
+
+        def fake_comfy(method, path, **kwargs):
+            if path.startswith("/history/"):
+                return {}
+            if path == "/queue":
+                return {"queue_running": [[0, job_id]], "queue_pending": []}
+            raise AssertionError(f"Unexpected call {path}")
+
+        with patch.object(comfy, "call_comfy", side_effect=fake_comfy):
+            res = self.client.get(f"/api/inference/{job_id}")
+            self.assertEqual(res.status_code, 200)
+            self.assertEqual(res.json["status"], "running")
+            self.assertEqual(res.json["completedCount"], 1)
+            self.assertEqual(res.json["totalCount"], 3)
+            self.assertEqual(len(res.json["images"]), 1)
+            self.assertEqual(res.json["images"][0]["seed"], 100)
+            with self.client.get(res.json["images"][0]["url"]) as img_res:
+                self.assertEqual(img_res.data, valid_png)
+
+        # Once image 1 finishes flushing, it streams on the next poll.
+        (comfy_dir / f"{job_id}_1_00001_.png").write_bytes(valid_png)
+        with patch.object(comfy, "call_comfy", side_effect=fake_comfy):
+            res = self.client.get(f"/api/inference/{job_id}")
+            self.assertEqual(res.json["completedCount"], 2)
+            self.assertEqual([img["seed"] for img in res.json["images"]], [100, 101])
 
 
 if __name__ == "__main__":

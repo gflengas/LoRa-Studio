@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, ref, watch } from 'vue';
+import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue';
 import {
   Image,
   Play,
@@ -7,11 +7,13 @@ import {
   Download,
   RotateCcw,
   Check,
+  Copy,
   RefreshCw,
-  GraduationCap,
   Pencil,
   Trash2,
   X,
+  ChevronLeft,
+  ChevronRight,
 } from '@lucide/vue';
 import type { ModelLibrary } from '../composables/useModels';
 import type { GeneratedImage, GenerationSettings, LocalLora } from '../types';
@@ -35,6 +37,7 @@ const {
 const settings = ref<GenerationSettings>({
   prompt: '',
   strength: 0.8,
+  guidance: null,
   width: 1024,
   height: 1024,
   images: 1,
@@ -155,11 +158,15 @@ function addTriggerWords() {
     .filter(Boolean)
     .join(', ');
 }
+let initializedModelId = '';
 watch(
-  modelId,
-  () => {
-    const model = selectedModel.value;
-    settings.value.steps = model?.defaults.steps ?? 8;
+  selectedModel,
+  (model) => {
+    const nextId = model?.id ?? '';
+    if (!nextId || nextId === initializedModelId) return;
+    initializedModelId = nextId;
+    settings.value.steps = model!.defaults.steps ?? 8;
+    settings.value.guidance = model!.defaults.guidance ?? null;
   },
   { immediate: true },
 );
@@ -168,23 +175,126 @@ const busy = ref(false);
 const generationStatus = ref('Generating');
 const error = ref('');
 const output = ref<GeneratedImage[]>([]);
-const index = ref(0);
-const current = computed(() => output.value[index.value]);
+const expectedCount = ref(0);
+const expectedAspect = ref('1 / 1');
+const lightboxDialog = ref<HTMLDialogElement | null>(null);
+const activeImageIndex = ref<number | null>(null);
+
+const slotCount = computed(() =>
+  busy.value ? Math.max(expectedCount.value, output.value.length) : output.value.length,
+);
+
+const gridSlots = computed(() => {
+  const byIndex = new Map<number, GeneratedImage>();
+  output.value.forEach((img, i) => {
+    byIndex.set(img.index ?? i, img);
+  });
+  return Array.from({ length: slotCount.value }, (_, slotIndex) => ({
+    slotIndex,
+    image: byIndex.get(slotIndex) ?? null,
+  }));
+});
+
+const orderedImages = computed(() =>
+  [...output.value].sort((a, b) => (a.index ?? 0) - (b.index ?? 0)),
+);
+
+const activeImage = computed(() =>
+  activeImageIndex.value !== null
+    ? orderedImages.value[activeImageIndex.value] ?? null
+    : null,
+);
+
 const canGenerate = computed(
   () => !!modelId.value && catalog.value.inferenceAvailable && !loading.value,
 );
+
+function openLightbox(image: GeneratedImage) {
+  const idx = orderedImages.value.findIndex(
+    (item) => item.url === image.url && item.seed === image.seed,
+  );
+  if (idx < 0) return;
+  activeImageIndex.value = idx;
+  if (lightboxDialog.value && !lightboxDialog.value.open) {
+    lightboxDialog.value.showModal();
+  }
+}
+
+function closeLightbox() {
+  if (lightboxDialog.value?.open) {
+    lightboxDialog.value.close();
+  }
+  activeImageIndex.value = null;
+}
+
+function stepLightbox(delta: number) {
+  const total = orderedImages.value.length;
+  if (activeImageIndex.value === null || total <= 1) return;
+  activeImageIndex.value = (activeImageIndex.value + delta + total) % total;
+}
+
+function onLightboxBackdropClick(event: MouseEvent) {
+  if (event.target === lightboxDialog.value) {
+    closeLightbox();
+  }
+}
+
+function onLightboxKeydown(event: KeyboardEvent) {
+  if (!lightboxDialog.value?.open) return;
+  if (event.key === 'ArrowLeft') {
+    event.preventDefault();
+    stepLightbox(-1);
+  } else if (event.key === 'ArrowRight') {
+    event.preventDefault();
+    stepLightbox(1);
+  }
+}
+
+async function copySeed(seed: number) {
+  try {
+    await navigator.clipboard.writeText(String(seed));
+    emit('notice', `Copied seed ${seed}`);
+  } catch {
+    settings.value.seed = seed;
+    emit('notice', 'Seed copied to generation settings');
+  }
+}
+
+function reuseSeed(seed: number) {
+  settings.value.seed = seed;
+  emit('notice', `Seed ${seed} copied to generation settings`);
+}
+
+onMounted(() => {
+  window.addEventListener('keydown', onLightboxKeydown);
+});
+
+onBeforeUnmount(() => {
+  window.removeEventListener('keydown', onLightboxKeydown);
+});
+
 function imageUrl(value: string) {
   const url = new URL(value, window.location.origin);
   if (!['http:', 'https:'].includes(url.protocol))
     throw new Error('Invalid image URL returned by the backend.');
   return url.href;
 }
+
+function normalizeImages(images: GeneratedImage[]) {
+  return images.map((image, i) => ({
+    ...image,
+    index: image.index ?? i,
+    url: imageUrl(image.url),
+  }));
+}
+
 async function generate() {
   if (busy.value || loading.value) return;
   if (!settings.value.prompt.trim()) return;
   if (!gpu.claim('inference')) return;
   busy.value = true;
   error.value = '';
+  closeLightbox();
   try {
     const requestedModel = modelId.value;
     const requestedLora = loraId.value;
@@ -203,8 +313,13 @@ async function generate() {
         'No supported model is available. Refresh the model list.',
       );
     const [width, height] = size.value.split('x').map(Number);
-    const request = {
-      ...settings.value,
+    const supportsGuidance = selectedModel.value?.defaults.guidance !== undefined;
+    const { guidance, ...baseSettings } = settings.value;
+    const request: GenerationSettings = {
+      ...baseSettings,
+      ...(supportsGuidance && guidance !== null && guidance !== undefined
+        ? { guidance }
+        : {}),
       width,
       height,
       seed:
@@ -212,6 +327,9 @@ async function generate() {
           ? null
           : Number(settings.value.seed),
     };
+    expectedCount.value = request.images;
+    expectedAspect.value = `${width} / ${height}`;
+    output.value = [];
     const result = await generateImages(
       modelId.value,
       loraId.value,
@@ -219,14 +337,14 @@ async function generate() {
       (status) => {
         generationStatus.value = status;
       },
+      (partialImages, _completed, total) => {
+        expectedCount.value = total;
+        output.value = normalizeImages(partialImages);
+      },
     );
     if (!result.images?.length)
       throw new Error('The backend returned no images.');
-    output.value = result.images.map((image) => ({
-      ...image,
-      url: imageUrl(image.url),
-    }));
-    index.value = 0;
+    output.value = normalizeImages(result.images);
   } catch (cause) {
     library.reportConnectionError(cause);
     error.value = library.connectionError.value
@@ -407,6 +525,33 @@ async function generate() {
           />
           <output for="strength">{{ settings.strength.toFixed(2) }}</output>
         </div>
+        <div
+          v-if="selectedModel?.defaults.guidance !== undefined"
+          class="field"
+        >
+          <div class="strength">
+            <label for="guidance">Model guidance</label>
+            <input
+              id="guidance"
+              v-model.number="settings.guidance"
+              type="range"
+              min="1"
+              max="5"
+              step="0.1"
+            />
+            <output for="guidance">
+              {{
+                (
+                  settings.guidance ?? selectedModel.defaults.guidance
+                ).toFixed(1)
+              }}
+            </output>
+          </div>
+          <p class="muted lora-meta-text">
+            Lower (2.0–2.5) gives a raw, natural photo look; default (3.5) is
+            more polished.
+          </p>
+        </div>
         <div class="field">
           <label for="prompt">Prompt</label>
           <textarea
@@ -497,13 +642,16 @@ async function generate() {
     >
       <div class="spread">
         <h2>Output</h2>
-        <span v-if="busy" class="badge">{{ generationStatus }}</span>
-        <span v-else-if="current" class="badge inline">
-          <Check />
+        <span v-if="busy" class="badge inline">
+          <Loader2 :size="14" class="spin" />
+          {{ generationStatus }}
+        </span>
+        <span v-else-if="orderedImages.length" class="badge inline">
+          <Check :size="14" />
           Completed
         </span>
       </div>
-      <div v-if="!current" class="output-empty">
+      <div v-if="!slotCount" class="output-empty">
         <Loader2 v-if="busy" class="spin" />
         <Image v-else />
         <h3>
@@ -514,57 +662,145 @@ async function generate() {
         <p class="muted">
           {{
             busy
-              ? 'The result will appear here when it is ready.'
+              ? 'Each image will appear here as soon as it finishes.'
               : 'Choose a model, add a prompt, and generate an image.'
           }}
         </p>
       </div>
       <template v-else>
-        <img
-          class="generated-image"
-          :src="current.url"
-          :alt="`Generated portrait ${index + 1}`"
-        />
-        <div v-if="output.length > 1" class="output-thumbnails">
+        <div
+          class="output-grid"
+          :class="{ single: slotCount === 1 }"
+        >
+          <template v-for="slot in gridSlots" :key="slot.slotIndex">
+            <button
+              v-if="slot.image"
+              type="button"
+              class="output-card"
+              :aria-label="`Inspect generated image ${slot.slotIndex + 1}, seed ${slot.image.seed}`"
+              @click="openLightbox(slot.image)"
+            >
+              <div
+                class="output-card-media"
+                :style="{
+                  aspectRatio: `${slot.image.width} / ${slot.image.height}`,
+                }"
+              >
+                <img
+                  :src="slot.image.url"
+                  :alt="`Generated portrait ${slot.slotIndex + 1}`"
+                />
+              </div>
+              <div class="output-card-meta">
+                <span>#{{ slot.slotIndex + 1 }}</span>
+                <span class="muted">Seed {{ slot.image.seed }}</span>
+              </div>
+            </button>
+            <div
+              v-else
+              class="output-card output-card-placeholder"
+              aria-live="polite"
+            >
+              <div
+                class="output-card-media output-placeholder-box"
+                :style="{ aspectRatio: expectedAspect }"
+              >
+                <Loader2 class="spin" :size="24" />
+                <span class="muted">
+                  {{
+                    slot.slotIndex === orderedImages.length
+                      ? `Generating #${slot.slotIndex + 1}…`
+                      : `Waiting for #${slot.slotIndex + 1}…`
+                  }}
+                </span>
+              </div>
+              <div class="output-card-meta">
+                <span>#{{ slot.slotIndex + 1 }}</span>
+                <span class="muted">Pending</span>
+              </div>
+            </div>
+          </template>
+        </div>
+      </template>
+    </section>
+
+    <dialog
+      ref="lightboxDialog"
+      class="output-lightbox"
+      aria-label="Generated image preview"
+      @click="onLightboxBackdropClick"
+      @close="activeImageIndex = null"
+    >
+      <div v-if="activeImage && activeImageIndex !== null" class="stack">
+        <div class="spread">
+          <div class="stack" style="gap: 2px">
+            <strong>
+              Image {{ activeImageIndex + 1 }} of {{ orderedImages.length }}
+            </strong>
+            <span class="muted lora-meta-text">
+              {{ activeImage.width }} × {{ activeImage.height }} · Seed
+              {{ activeImage.seed }}
+            </span>
+          </div>
           <button
-            v-for="(image, i) in output"
-            :key="i"
             type="button"
-            :aria-label="`View image ${i + 1}`"
-            :aria-pressed="index === i"
-            @click="index = i"
+            class="button outline icon-button"
+            aria-label="Close preview"
+            @click="closeLightbox"
           >
-            <img :src="image.url" alt="" />
+            <X :size="16" />
           </button>
         </div>
+        <img
+          class="output-lightbox-img"
+          :src="activeImage.url"
+          :alt="`Generated portrait ${activeImageIndex + 1}`"
+        />
         <div class="output-actions">
           <a
-            class="button outline"
-            :href="current.url"
-            :download="`lora-${current.seed}.png`"
+            class="button primary"
+            :href="activeImage.url"
+            :download="`lora-${activeImage.seed}.png`"
           >
-            <Download />
+            <Download :size="16" />
             Save Image
           </a>
           <button
+            type="button"
             class="button outline"
-            @click="
-              settings.seed = current!.seed;
-              emit('notice', 'Seed copied to generation settings');
-            "
+            @click="reuseSeed(activeImage.seed)"
           >
-            <RotateCcw />
+            <RotateCcw :size="16" />
             Reuse Seed
           </button>
-          <button class="button outline" @click="emit('train')">
-            <GraduationCap />
-            Open Training
+          <button
+            type="button"
+            class="button outline"
+            @click="copySeed(activeImage.seed)"
+          >
+            <Copy :size="16" />
+            Copy Seed
           </button>
         </div>
-        <p class="muted">
-          {{ current.width }} × {{ current.height }} · Seed {{ current.seed }}
-        </p>
-      </template>
-    </section>
+        <div v-if="orderedImages.length > 1" class="spread">
+          <button
+            type="button"
+            class="button outline"
+            @click="stepLightbox(-1)"
+          >
+            <ChevronLeft :size="16" />
+            Previous
+          </button>
+          <button
+            type="button"
+            class="button outline"
+            @click="stepLightbox(1)"
+          >
+            Next
+            <ChevronRight :size="16" />
+          </button>
+        </div>
+      </div>
+    </dialog>
   </div>
 </template>

@@ -109,7 +109,7 @@ export interface LocalModel {
   id: string;
   name: string;
   family?: string;
-  defaults: { steps: number };
+  defaults: { steps: number; guidance?: number };
   fixedSteps?: boolean;
 }
 export interface LocalLora {
@@ -133,6 +133,7 @@ export interface ModelCatalog {
 export interface GenerationSettings {
   prompt: string;
   strength: number;
+  guidance?: number | null;
   width: number;
   height: number;
   images: number;
@@ -140,6 +141,7 @@ export interface GenerationSettings {
   seed: number | null;
 }
 export interface GeneratedImage {
+  index?: number;
   url: string;
   seed: number;
   width: number;
@@ -147,4 +149,6 @@ export interface GeneratedImage {
 }
 export interface GenerationResult {
   images: GeneratedImage[];
+  completedCount?: number;
+  totalCount?: number;
 }
